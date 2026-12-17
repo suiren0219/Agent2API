@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1
+# Agent2API v3.7.2 补丁版镜像（linux/amd64，CI 构建）
+#
+# 基于上游 v3.7.2 Dockerfile，仅改一处构建环境差异：
+#   - crates.io 走 rsproxy.cn（历史构建验证直连 crates.io 会卡死）
+# 运行时层与上游完全一致：debian:bookworm-slim + EXPOSE 3065 +
+# ENTRYPOINT agent2api-server + HEALTHCHECK。镜像内不含任何密钥/凭据。
+#
+# 前置：desktop-tauri/ui 已由 CI 的 UI 构建步骤产出（见 build.yml）。
+# 上游 Dockerfile 的 bundle 阶段（--target bundle 导出更新包）原样保留，
+# 且必须排在运行时阶段之前（最后一个阶段才是镜像）。
+
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
+WORKDIR /build
+
+# crates.io 镜像（rsproxy.cn，国内直连可用；不传代理参数）
+RUN mkdir -p /usr/local/cargo/registry \
+    && printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n\
+[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n\
+[registries.rsproxy]\nindex = "sparse+https://rsproxy.cn/index/"\n\
+[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml
+
+ARG TARGETARCH
+ARG BUILDARCH
+# 保留上游 amd64 → amd64/arm64 主链；本次只构建 linux/amd64
+RUN case "$BUILDARCH/$TARGETARCH" in \
+        amd64/amd64|amd64/arm64|arm64/arm64) ;; \
+        *) printf '%s\n' "Rust 构建只支持 amd64 → amd64/arm64 或 arm64 → arm64，实际 $BUILDARCH → $TARGETARCH" >&2; exit 1 ;; \
+    esac
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+        rustup target add aarch64-unknown-linux-gnu \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+
+RUN { echo '#!/bin/sh -e'; \
+      echo 'cd /build/src-tauri'; \
+      echo 'if [ "$TARGETARCH" = "arm64" ]; then'; \
+      echo '  cargo build --locked --release -p agent2api-server --target aarch64-unknown-linux-gnu --target-dir /build/target'; \
+      echo '  cp /build/target/aarch64-unknown-linux-gnu/release/agent2api-server /build/agent2api-server'; \
+      echo 'else'; \
+      echo '  cargo build --locked --release -p agent2api-server --target-dir /build/target'; \
+      echo '  cp /build/target/release/agent2api-server /build/agent2api-server'; \
+      echo 'fi'; \
+    } > /build/cargo-build.sh && chmod +x /build/cargo-build.sh
+
+COPY desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/Cargo.lock src-tauri/
+COPY desktop-tauri/src-tauri/.cargo/config.toml src-tauri/.cargo/config.toml
+COPY desktop-tauri/src-tauri/server/Cargo.toml src-tauri/server/
+RUN mkdir -p src-tauri/server/src/bin src-tauri/src \
+    && echo "" > src-tauri/server/src/lib.rs \
+    && echo "fn main() {}" > src-tauri/server/src/bin/agent2api-server.rs \
+    && echo "" > src-tauri/src/lib.rs \
+    && echo "fn main() {}" > src-tauri/src/main.rs
+RUN /build/cargo-build.sh
+
+COPY desktop-tauri/src-tauri/server/src src-tauri/server/src
+COPY desktop-tauri/src-tauri/server/build.rs src-tauri/server/
+COPY desktop-tauri/src-tauri/server/assets src-tauri/server/assets
+COPY desktop-tauri/ui ui
+RUN cd src-tauri \
+    && find server/src -type f -exec touch {} + \
+    && touch server/build.rs \
+    && /build/cargo-build.sh
+
+# 服务端更新包导出（与上游一致，保持在运行时阶段之前）
+FROM scratch AS bundle
+COPY --from=builder /build/agent2api-server /bundle/agent2api-server
+COPY desktop-tauri/ui /bundle/ui
+COPY LICENSE /bundle/LICENSE
+COPY licenses/ /bundle/licenses/
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/agent2api-server /usr/local/bin/agent2api-server
+COPY desktop-tauri/ui /app/ui
+COPY LICENSE /app/LICENSE
+COPY licenses/ /app/licenses/
+
+ENV AGENT2API_HOST=0.0.0.0 \
+    AGENT2API_PROXY_HOME=/data \
+    AGENT2API_UI_DIR=/app/ui \
+    AGENT2API_CAPTCHA_ENABLED=1 \
+    AGENT2API_SELF_UPDATE=1 \
+    TZ=Asia/Shanghai
+VOLUME ["/data"]
+EXPOSE 3065
+WORKDIR /app
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD if [ -n "$AGENT2API_TLS_CERT" ]; then \
+        curl --noproxy '*' -kfsS "https://127.0.0.1:${AGENT2API_PROXY_PORT:-3065}/health"; \
+    else \
+        curl --noproxy '*' -fsS "http://127.0.0.1:${AGENT2API_PROXY_PORT:-3065}/health"; \
+    fi
+ENTRYPOINT ["/usr/local/bin/agent2api-server"]
