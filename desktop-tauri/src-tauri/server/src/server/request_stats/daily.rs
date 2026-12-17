@@ -284,12 +284,14 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
 /// 只写积分相关的列（回填专用）。
 ///
 /// 回填的契约是「**不改变**原 requests / tokens / 成功数」，整行 UPSERT 会把这些
-/// 列一起写回去；这条只碰积分列与五个维度 JSON 列的 UPDATE 把约束写进语句本身。
+/// 列一起写回去；这条只碰积分列与六个维度 JSON 列的 UPDATE 把约束写进语句本身
+/// （`client_ip_stats` 也在内：积分回填会合并它的 credit，漏写会让 clientIps
+/// 维度的积分永远停留在 0/0，与其余五维不一致）。
 pub(super) fn update_credit_columns(conn: &Connection, day: &DailyEntry) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE request_daily SET model_tokens = ?2, provider_stats = ?3, account_stats = ?4, \
-         client_stats = ?5, api_key_stats = ?6, credit_sum = ?7, credit_known_requests = ?8, \
-         credit_stats_version = ?9 WHERE date = ?1",
+         client_stats = ?5, api_key_stats = ?6, client_ip_stats = ?7, credit_sum = ?8, \
+         credit_known_requests = ?9, credit_stats_version = ?10 WHERE date = ?1",
         params![
             day.date,
             encode_accum(&day.model_tokens),
@@ -297,6 +299,7 @@ pub(super) fn update_credit_columns(conn: &Connection, day: &DailyEntry) -> rusq
             encode_accum(&day.account_stats),
             encode_accum(&day.client_stats),
             encode_accum(&day.api_key_stats),
+            encode_accum(&day.client_ip_stats),
             day.credit.sum,
             day.credit.known,
             day.credit_stats_version,

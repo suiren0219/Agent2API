@@ -1592,11 +1592,15 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         // `GET /v1/responses` 是 WebSocket 握手入口（或返回 426 的普通探针），
         // 握手阶段只验 Key 有效性，不预占单次调用的用量租约；每轮真实
         // `response.create` 对话由 `responses_ws` 逐轮执行 `authenticate_call`。
+        // `GET /v1/models` 是只读探针（2026-11-19 收紧为强制鉴权，本地补丁）：
+        // 不消耗模型额度，因此走 `authenticate` 只验 Key、不预占并发/用量租约
+        // —— 超额 Key 也应能拿到 200 的模型清单（与 keys_api 契约一致）。
         let is_responses_ws_handshake =
             path == "/v1/responses" && *request.method() == Method::GET;
         let access = if path == "/v1/messages/count_tokens"
             || path == "/claude-desktop/v1/messages/count_tokens"
             || is_responses_ws_handshake
+            || path == "/v1/models"
         {
             api::model_access::authenticate(request.headers(), "")
         } else {

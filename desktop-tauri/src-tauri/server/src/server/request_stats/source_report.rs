@@ -427,6 +427,9 @@ fn build_source_details(
                 crate::server::core::client::display_name(client_id, client_label(client_id))
             });
         let total_reqs = matched.map(|item| item.usage.requests).unwrap_or(0);
+        let (credit, credit_known, credit_missing) = matched
+            .map(|item| item.usage.credit.coverage(item.usage.requests))
+            .unwrap_or((Value::Null, 0, 0));
         let api_keys = build_client_api_keys(keys, client_id);
         let api_keys_reqs: i64 = api_keys
             .iter()
@@ -441,6 +444,9 @@ fn build_source_details(
             "totalTokens": matched.map(|item| item.usage.tokens).unwrap_or(0),
             "costUsd": matched.map(|item| item.usage.cost_usd).unwrap_or(0.0),
             "unpricedRequests": matched.map(|item| item.usage.unpriced_requests).unwrap_or(0),
+            "credit": credit,
+            "creditKnownRequests": credit_known,
+            "creditMissingRequests": credit_missing,
             "apiKeysComplete": api_keys_reqs >= total_reqs,
             "modelsComplete": models_reqs >= total_reqs,
             "apiKeys": api_keys,
