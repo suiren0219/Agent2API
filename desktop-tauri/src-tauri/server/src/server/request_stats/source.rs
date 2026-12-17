@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use super::record::CreditAccum;
+
 pub(super) const SOURCE_STATS_VERSION: i64 = 3;
 
 /// 推理入口由中间件提取的客户端 IP（经 IPv4-mapped IPv6 归一化）。
@@ -107,6 +109,9 @@ pub(super) struct UsageAccum {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+    /// 该来源（客户端 / Key / IP）在这份累计里的积分覆盖。
+    #[serde(rename = "credit", default)]
+    pub credit: CreditAccum,
 }
 
 impl UsageAccum {
@@ -121,6 +126,7 @@ impl UsageAccum {
         self.last_used_at = self.last_used_at.max(other.last_used_at);
         self.cost_usd += other.cost_usd;
         self.unpriced_requests += other.unpriced_requests;
+        self.credit.merge(&other.credit);
     }
 }
 

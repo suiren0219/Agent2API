@@ -114,25 +114,16 @@ fn api_disabled() -> Response {
 
 /* ─── Skill 端点 ───────────────────────────────────────────── */
 
-/// GET /skill/web-search
-pub async fn skill_metadata(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+/// GET /skill/web-search —— 与 api_metadata 同口径的最小说明。
+///
+/// 2026-11-19 收紧（finding #79）：原先匿名可读 version / variants /
+/// recommended_variant / endpoints，与 /api/web-search 是同一类泄露；
+/// 变体与用法说明归 SKILL.md 包与面板文档。POST search/fetch 行为不变。
+pub async fn skill_metadata() -> Response {
     if !tool_services::is_enabled(tool_services::WEB_SEARCH_SERVICE_ID, "skill") {
         return skill_disabled();
     }
-    let base = base_url(&headers, &state);
-    json_response(
-        StatusCode::OK,
-        json!({
-            "name": tool_services::WEB_SEARCH_SKILL_NAME,
-            "version": tool_services::WEB_SEARCH_SKILL_VERSION,
-            "recommended_variant": tool_services::recommended_skill_variant(),
-            "variants": tool_services::skill_variants(),
-            "endpoints": {
-                "search": format!("{}/skill/web-search/search", base.trim_end_matches('/')),
-                "fetch": format!("{}/skill/web-search/fetch", base.trim_end_matches('/')),
-            },
-        }),
-    )
+    json_response(StatusCode::OK, json!({ "name": tool_services::WEB_SEARCH_SKILL_NAME }))
 }
 
 async fn run_tool_operation(
@@ -207,24 +198,17 @@ pub async fn skill_fetch(State(state): State<ServerState>, headers: HeaderMap, b
 
 /* ─── REST API 端点 ────────────────────────────────────────── */
 
-/// GET /api/web-search
-pub async fn api_metadata(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+/// GET /api/web-search —— 服务说明的最小形态。
+///
+/// 2026-11-19 收紧（本地渗透测试 finding #79）：这条原先匿名可读，且会自报
+/// 家门 —— 组件版本、鉴权方式、后端 search/fetch 的完整地址，都是给针对性
+/// 攻击递情报。现在只回服务名；真实调用方（POST search/fetch，必须带 Key）
+/// 本来就知道端点在哪，用法说明归面板文档。POST 两条的行为不变。
+pub async fn api_metadata() -> Response {
     if !tool_services::is_enabled(tool_services::WEB_SEARCH_SERVICE_ID, "api") {
         return api_disabled();
     }
-    let base = base_url(&headers, &state);
-    json_response(
-        StatusCode::OK,
-        json!({
-            "name": tool_services::WEB_SEARCH_SKILL_NAME,
-            "version": tool_services::WEB_SEARCH_SKILL_VERSION,
-            "auth": "Authorization: Bearer <Agent2API API Key>",
-            "endpoints": {
-                "search": format!("{}/api/web-search/search", base.trim_end_matches('/')),
-                "fetch": format!("{}/api/web-search/fetch", base.trim_end_matches('/')),
-            },
-        }),
-    )
+    json_response(StatusCode::OK, json!({ "name": tool_services::WEB_SEARCH_SKILL_NAME }))
 }
 
 async fn api_operation(state: &ServerState, scope: Option<&KeyScope>, body: Bytes, operation: &str) -> Response {

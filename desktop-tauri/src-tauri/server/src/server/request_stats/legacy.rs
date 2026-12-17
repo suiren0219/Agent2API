@@ -77,6 +77,10 @@ pub(crate) fn parse_daily_jsonl(text: &str) -> BTreeMap<String, DailyEntry> {
                 existing.cache_input_tokens += item.cache_input_tokens;
                 existing.cost_usd += item.cost_usd;
                 existing.unpriced_requests += item.unpriced_requests;
+                existing.credit.merge(&item.credit);
+                existing.credit_stats_version = existing
+                    .credit_stats_version
+                    .max(item.credit_stats_version);
                 for acc in item.model_tokens {
                     push_model_accum(
                         &mut existing.model_tokens,
@@ -85,6 +89,7 @@ pub(crate) fn parse_daily_jsonl(text: &str) -> BTreeMap<String, DailyEntry> {
                         acc.requests,
                         acc.cost_usd,
                         acc.unpriced_requests,
+                        acc.credit,
                     );
                 }
                 // provider 维度同理逐行合并（同一天多行时两组都要合上，
@@ -98,6 +103,7 @@ pub(crate) fn parse_daily_jsonl(text: &str) -> BTreeMap<String, DailyEntry> {
                         acc.tokens,
                         acc.cost_usd,
                         acc.unpriced_requests,
+                        acc.credit,
                     );
                 }
                 // 账号维度同理（理由与 provider 那条一致：合并要不全做、要不全不做）
@@ -112,6 +118,7 @@ pub(crate) fn parse_daily_jsonl(text: &str) -> BTreeMap<String, DailyEntry> {
                         acc.tokens,
                         acc.cost_usd,
                         acc.unpriced_requests,
+                        acc.credit,
                     );
                 }
             }
@@ -271,6 +278,8 @@ pub(crate) fn import_legacy_daily(
             daily::upsert_daily(&tx, day)?;
         }
     }
+    // 旧日报刚进库：积分字段在 v53 之后才存在，这里同事务按仍保留的明细补一次。
+    super::credit_backfill::backfill_credit(&tx)?;
     // 标记与数据同事务提交（本项幂等的全部依据）
     write_marker(&tx, MARKER_DAILY)?;
     tx.commit()?;

@@ -157,6 +157,9 @@ pub async fn run_upgrade(State(state): State<ServerState>) -> Response {
             // 的报表会一直把映射别名当成独立模型。
             request_stats.remap_model_dimension_once();
             request_stats.backfill_source_dimensions();
+            // 旧日报刚导入：来源维度补齐之后再补积分字段（只补积分、不动
+            // requests/tokens/成功数，版本闸门保证幂等）。
+            request_stats.backfill_credit_dimensions();
             request_stats.backfill_pricing_once();
             request_stats.prune();
             if let Some(logs) = logging::store_ref() {

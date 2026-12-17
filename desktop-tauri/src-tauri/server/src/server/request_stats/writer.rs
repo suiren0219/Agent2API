@@ -59,6 +59,7 @@ impl RequestStats {
         if !write_request_row && !needs_daily && limiter_event.is_none() && key_usage_event.is_none() {
             return;
         }
+        self.ensure_credit_ready();
         let record = entry.normalize();
         let bounds = retention::RetentionBounds::of(retention);
         let maintain = write_request_row && self.should_maintain();
@@ -157,6 +158,7 @@ impl RequestStats {
         if id.is_empty() || !self.retention().request_log_enabled {
             return;
         }
+        self.ensure_credit_ready();
         let model = clamp_model_cow(model);
         let client_model = clamp_model_cow(client_model);
         let bounds = self.retention_bounds();
@@ -194,6 +196,7 @@ impl RequestStats {
     }
 
     pub fn sweep_stale_running(&self) {
+        self.ensure_credit_ready();
         let bounds = self.retention_bounds();
         let guard = self.guard();
         let finished = self.with_conn_mut(&guard, |conn| {

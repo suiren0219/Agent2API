@@ -8,8 +8,8 @@ import {
   RANGES, DEFAULT_RANGE, RANGE_KEY, RANGE_LABEL, RANGE_OPTION_LABEL,
   CUSTOM_RANGE,
   readRange, readCustomRange, saveCustomRange,
-  modelColorMap,
-  type CustomRange, type StatsGroup, type StatsSummary,
+  modelColorMap, metricEmptyText, metricShortLabel,
+  type CustomRange, type MetricKind, type StatsGroup, type StatsSummary,
 } from './report-charts'
 import { t } from '../i18n'
 import { ReportOverview } from './report/overview-panel'
@@ -102,6 +102,21 @@ const ORIGIN_OPTIONS: readonly SegmentedControlOption<string>[] = [
   { value: 'gateway', label: t('网关') },
   { value: 'local_direct', label: t('本机直连') },
 ]
+
+/** 口径切换是整页共用的：概览、排行、饼图、趋势、热力图与缓存右轴读同一份选择。 */
+const METRIC_OPTIONS: readonly SegmentedControlOption<MetricKind>[] = [
+  { value: 'tokens', label: t('Token') },
+  { value: 'requests', label: t('请求数') },
+  { value: 'credit', label: t('积分') },
+]
+
+/** 排行 / 饼图的说明跟着口径走：Token 口径保留逐维细节，其它口径先讲清百分比分母。 */
+function metricRankTip(base: string, metric: MetricKind): string {
+  if (metric === 'tokens') return base
+  return t('当前按{metric}口径统计这一维的排行：数值越高越靠前，百分比按当前口径的合计计算。积分只统计有读数的请求，缺少读数会单独说明。', {
+    metric: metricShortLabel(metric),
+  })
+}
 
 /**
  * 各面板头上那枚小问号的说明（原文逐字照抄 index.html 的 data-tip，一条都不能少、
@@ -227,6 +242,8 @@ function ReportPage() {
   /** 积分报表正在加载（首次）：之后的重拉不闪加载态，旧读数留在屏幕上直到新数据到 */
   const [creditLoading, setCreditLoading] = React.useState(true)
   const [range, setRange] = React.useState<string>(readRange)
+  /** 整页共用的用量口径：Token / 请求数 / 积分 */
+  const [metric, setMetric] = React.useState<MetricKind>('tokens')
   const [origin, setOrigin] = React.useState<string>('all')
   /** 自定义区间（起止本地自然日）：只有档位选中「自定义」时随请求发出 */
   const [custom, setCustom] = React.useState<CustomRange>(readCustomRange)
@@ -542,24 +559,26 @@ function ReportPage() {
               {rawSummary?.hasLocalDirect || origin !== 'all' ? (
                 <SegmentedControl options={ORIGIN_OPTIONS} value={origin} onValueChange={changeOrigin} aria-label={t('统计数据来源')} />
               ) : null}
+              <SegmentedControl options={METRIC_OPTIONS} value={metric}
+                onValueChange={value => setMetric(value as MetricKind)} aria-label={t('报表用量口径')} />
               <SegmentedControl options={RANGE_OPTIONS} value={range} onValueChange={changeRange} aria-label={t('报表时间范围')} />
             </div>
             {range === CUSTOM_RANGE ? <DateRangeFields dates={custom} onChange={changeCustomDate} /> : null}
           </div>
         </PageHeader>
-        <ReportOverview summary={summary} loading={loading} />
+        <ReportOverview summary={summary} loading={loading} metric={metric} providers={providerList} />
 
       {/* ── Top 提供商 / Top 账号（并排两张卡，各自独立判断显隐）── */}
       <div className='report-rank-grid'>
         {accountList ? (
           <RankPanel panelId='report-accounts-panel' listId='report-accounts' labelId='report-accounts-label'
-            title={t('Top 账号')} tip={TIP_ACCOUNTS} rows={accountList}
-            badge={renderAccountBadge} emptyText={t('所选范围内还没有账号用量')} />
+            title={t('Top 账号')} tip={metricRankTip(TIP_ACCOUNTS, metric)} rows={accountList} metric={metric}
+            badge={renderAccountBadge} emptyText={metricEmptyText(accountList, metric, t('所选范围内还没有账号用量'))} />
         ) : null}
         {providerList ? (
           <RankPanel panelId='report-providers-panel' listId='report-providers' labelId='report-providers-label'
-            title={t('Top 提供商')} tip={TIP_PROVIDERS} rows={providerList}
-            emptyText={t('所选范围内还没有请求记录')} />
+            title={t('Top 提供商')} tip={metricRankTip(TIP_PROVIDERS, metric)} rows={providerList} metric={metric}
+            emptyText={metricEmptyText(providerList, metric, t('所选范围内还没有请求记录'))} />
         ) : null}
       </div>
 
@@ -579,12 +598,13 @@ function ReportPage() {
         onModelMergeRulesChange={updateModelMergeRules}
         onProviderMergeRulesChange={updateProviderMergeRules}
         lookupProviderLabel={lookupProviderLabel}
+        metric={metric}
       />
 
-      <ActivityPanel summary={summary} loading={loading} />
+      <ActivityPanel summary={summary} loading={loading} metric={metric} />
       <CacheWindows summary={summary} loading={loading} />
-      <ReportDailyTrend summary={summary} loading={loading} />
-      <CacheTrendPanel summary={summary} loading={loading} colors={modelColors} />
+      <ReportDailyTrend summary={summary} loading={loading} metric={metric} />
+      <CacheTrendPanel summary={summary} loading={loading} colors={modelColors} metric={metric} />
 
       {(summary?.clients || summary?.apiKeys) ? (
         <SourceStatsPanel

@@ -21,7 +21,7 @@ use rusqlite::{params, Connection};
 
 use super::aggregate::fold_into_daily;
 use super::clock::{date_key, day_of};
-use super::record::{bound_client_ip_accum, bound_model_accum, DailyEntry, ModelAccum, RequestEntry};
+use super::record::{bound_client_ip_accum, bound_model_accum, CreditAccum, DailyEntry, ModelAccum, RequestEntry};
 use super::report::{model_stat_key, push_account_accum, push_model_accum, push_provider_accum};
 use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, UsageAccum};
 use super::source_report::{merge_client_ip, merge_client_with_models, merge_key};
@@ -136,7 +136,7 @@ pub(super) fn select_daily_for_origin_stream(
     let mut stmt = conn.prepare(
         "SELECT ts, model, upstream_model, provider, account_id, account_name, \
                 status, error, total_tokens, prompt_tokens, completion_tokens, \
-                cache_read_tokens, cache_creation_tokens, cost_usd, \
+                cache_read_tokens, cache_creation_tokens, cost_usd, credit, \
                 client, api_key_id, api_key_name, api_key_source, \
                 CASE WHEN client_evidence <> '' AND client_evidence <> '{}' \
                           AND instr(client_evidence, 'clientName') > 0 \
@@ -165,12 +165,13 @@ pub(super) fn select_daily_for_origin_stream(
         let cache_read_tokens: i64 = row.get(11)?;
         let cache_creation_tokens: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
         let cost_usd_raw: Option<f64> = row.get(13)?;
-        let client: String = row.get(14)?;
-        let api_key_id: String = row.get(15)?;
-        let api_key_name: String = row.get(16)?;
-        let api_key_source: String = row.get(17)?;
-        let recorded_client_name: String = row.get(18)?;
-        let client_ip: String = row.get(19)?;
+        let credit_raw: Option<f64> = row.get(14)?;
+        let client: String = row.get(15)?;
+        let api_key_id: String = row.get(16)?;
+        let api_key_name: String = row.get(17)?;
+        let api_key_source: String = row.get(18)?;
+        let recorded_client_name: String = row.get(19)?;
+        let client_ip: String = row.get(20)?;
 
         let key = date_key(day_of(ts));
         let day = map
@@ -187,6 +188,12 @@ pub(super) fn select_daily_for_origin_stream(
             .unwrap_or(0.0);
         let item_unpriced = i64::from(has_billable_tokens && cost_usd_raw.is_none());
         let model_key = model_stat_key(&model, &upstream_model);
+        let credit_reading = if success {
+            credit_raw.filter(|v| v.is_finite() && *v >= 0.0)
+        } else {
+            None
+        };
+        let credit_accum = CreditAccum::from_option(credit_reading);
 
         let usage = UsageAccum {
             requests: 1,
@@ -199,6 +206,7 @@ pub(super) fn select_daily_for_origin_stream(
             last_used_at: Some(ts),
             cost_usd: item_cost,
             unpriced_requests: item_unpriced,
+            credit: credit_accum,
         };
         let label = recorded_client_name.trim();
         let model_accum = ModelAccum {
@@ -207,6 +215,7 @@ pub(super) fn select_daily_for_origin_stream(
             tokens: total_tokens,
             cost_usd: item_cost,
             unpriced_requests: item_unpriced,
+            credit: credit_accum,
         };
         merge_client_with_models(
             &mut day.client_stats,
@@ -245,6 +254,7 @@ pub(super) fn select_daily_for_origin_stream(
         day.cache_input_tokens += prompt_tokens;
         day.cost_usd += item_cost;
         day.unpriced_requests += item_unpriced;
+        day.credit.add_request(credit_reading);
 
         push_model_accum(
             &mut day.model_tokens,
@@ -253,6 +263,7 @@ pub(super) fn select_daily_for_origin_stream(
             1,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
         bound_model_accum(&mut day.model_tokens);
         push_provider_accum(
@@ -263,6 +274,7 @@ pub(super) fn select_daily_for_origin_stream(
             total_tokens,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
         push_account_accum(
             &mut day.account_stats,
@@ -274,6 +286,7 @@ pub(super) fn select_daily_for_origin_stream(
             total_tokens,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
     }
     for day in map.values_mut() {

@@ -1,6 +1,9 @@
 import * as React from 'react'
 import { Badge, Card, CardHeader, CardTitle, Empty, Meter, SegmentedControl, type SegmentedControlOption } from '@ui'
-import { formatInt, formatTokens, type CustomRange, type StatsGroup, type StatsSummary } from '../report-charts'
+import {
+  formatCredit, formatInt, formatTokens, type CustomRange, type StatsGroup, type StatsSummary,
+} from '../report-charts'
+import { creditCoverage, creditValue, type CreditCoverage, type CreditUsage } from '../../../../ui-shared/credit-usage'
 import { t } from '../../i18n'
 import { ClientIcon } from '../requests/request-brand'
 import { SourceDetailPane } from './source-inspector-detail'
@@ -84,12 +87,45 @@ export function SourceAvatar({ row, kind, size = 18 }: { row: StatsGroup; kind: 
   )
 }
 
-function sortRows(rows: StatsGroup[], sort: string): StatsGroup[] {
+export type SourceSort = 'credit' | 'tokens' | 'requests'
+
+/** 报表积分的行读数与覆盖（结构读取，不改后端契约）。 */
+export function sourceCreditOf(row: StatsGroup): number | null {
+  return creditValue((row as StatsGroup & CreditUsage).credit)
+}
+
+export function sourceCreditCoverage(row: StatsGroup): CreditCoverage {
+  return creditCoverage(row as StatsGroup & CreditUsage)
+}
+
+export function sourceCoverageTip(coverage: CreditCoverage): string {
+  if (coverage.unknown) return t('积分覆盖数据不可用')
+  if (coverage.total === 0) return t('所选范围内没有已结束的生产请求')
+  if (coverage.missing > 0) {
+    return t('积分覆盖 {known}/{total} 条已结束请求，{missing} 条缺失读数；缺失部分不按 Token 估算', {
+      known: coverage.known, total: coverage.total, missing: coverage.missing,
+    })
+  }
+  return t('积分覆盖完整：{total} 条已结束请求均有读数', { total: coverage.total })
+}
+
+function sortRows(rows: StatsGroup[], sort: SourceSort): StatsGroup[] {
+  const compareCredit = (leftValue: number | null, rightValue: number | null): number => {
+    if (leftValue === null && rightValue === null) return 0
+    // 未知积分排在有读数的行之后，避免 null 被当成 0 挤进榜首
+    if (leftValue === null) return 1
+    if (rightValue === null) return -1
+    return rightValue - leftValue
+  }
   return [...rows].sort((left, right) => {
-    const main = sort === 'requests' ? 'requests' : 'totalTokens'
-    const other = sort === 'requests' ? 'totalTokens' : 'requests'
-    return (Number(right[main]) || 0) - (Number(left[main]) || 0)
-      || (Number(right[other]) || 0) - (Number(left[other]) || 0)
+    const main = sort === 'credit'
+      ? compareCredit(sourceCreditOf(left), sourceCreditOf(right))
+      : sort === 'requests'
+        ? (Number(right.requests) || 0) - (Number(left.requests) || 0)
+        : (Number(right.totalTokens) || 0) - (Number(left.totalTokens) || 0)
+    return main
+      || (Number(right.totalTokens) || 0) - (Number(left.totalTokens) || 0)
+      || (Number(right.requests) || 0) - (Number(left.requests) || 0)
       || String(left.filterValue || left.id || '').localeCompare(String(right.filterValue || right.id || ''))
   })
 }
@@ -110,7 +146,7 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
   const keyRows = Array.isArray(summary.apiKeys) ? summary.apiKeys : null
 
   const [kind, setKind] = React.useState<SourceKind>(() => (clientRows ? 'clients' : clientIpRows ? 'clientIps' : 'apiKeys'))
-  const [sort, setSort] = React.useState<'tokens' | 'requests'>('tokens')
+  const [sort, setSort] = React.useState<SourceSort>('credit')
   const [selectedClientKey, setSelectedClientKey] = React.useState<string | null>(null)
   const [selectedClientIpKey, setSelectedClientIpKey] = React.useState<string | null>(null)
   const [selectedApiKey, setSelectedApiKey] = React.useState<string | null>(null)
@@ -131,7 +167,8 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
     return list
   }, [clientRows?.length, clientIpRows?.length, keyRows?.length])
 
-  const sortOptions = React.useMemo<readonly SegmentedControlOption<'tokens' | 'requests'>[]>(() => [
+  const sortOptions = React.useMemo<readonly SegmentedControlOption<SourceSort>[]>(() => [
+    { value: 'credit', label: t('按积分') },
     { value: 'tokens', label: t('按 Token') },
     { value: 'requests', label: t('按请求数') },
   ], [])
@@ -144,7 +181,10 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
   const sorted = React.useMemo(() => sortRows(rawList, sort), [rawList, sort])
 
   const totalMetric = React.useMemo(
-    () => sorted.reduce((sum, row) => sum + (Number(sort === 'requests' ? row.requests : row.totalTokens) || 0), 0),
+    () => sorted.reduce((sum, row) => {
+      if (sort === 'credit') return sum + (sourceCreditOf(row) ?? 0)
+      return sum + (Number(sort === 'requests' ? row.requests : row.totalTokens) || 0)
+    }, 0),
     [sorted, sort]
   )
   const totalTokensSum = React.useMemo(
@@ -199,7 +239,7 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
           )}
           <span className='tip-q' data-tip={isKey ? TIP_KEYS : isIp ? TIP_CLIENT_IPS : TIP_CLIENTS} />
           <div className='report-header-actions'>
-            <SegmentedControl<'tokens' | 'requests'>
+            <SegmentedControl<SourceSort>
               options={sortOptions}
               value={sort}
               onValueChange={setSort}
@@ -214,8 +254,12 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
               {sorted.map(row => {
                 const key = sourceIdentityKey(row, activeKind)
                 const active = key === sourceIdentityKey(selected, activeKind)
-                const metricVal = Number(sort === 'requests' ? row.requests : row.totalTokens) || 0
-                const pct = totalMetric > 0 ? (metricVal / totalMetric) * 100 : 0
+                const rowCredit = sourceCreditOf(row)
+                const creditUnknown = sort === 'credit' && rowCredit === null
+                const metricVal = sort === 'credit'
+                  ? (rowCredit ?? 0)
+                  : Number(sort === 'requests' ? row.requests : row.totalTokens) || 0
+                const pct = totalMetric > 0 && !creditUnknown ? (metricVal / totalMetric) * 100 : 0
                 const name = sourceName(row, activeKind)
                 return (
                   <button
@@ -239,15 +283,18 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
                         </span>
                         {isKey ? <KeyStateBadge row={row} /> : null}
                       </div>
-                      <span className='shrink-0 text-[12px] font-semibold text-foreground tabular-nums'>
-                        {sort === 'requests'
-                          ? t('{n} 次', { n: formatInt(row.requests) })
-                          : formatTokens(row.totalTokens)}
+                      <span className={`shrink-0 text-[12px] font-semibold tabular-nums${sort === 'credit' ? (creditUnknown ? ' metric-unknown' : ' text-credit') : ' text-foreground'}`}
+                        title={sort === 'credit' ? sourceCoverageTip(sourceCreditCoverage(row)) : undefined}>
+                        {sort === 'credit'
+                          ? (creditUnknown ? '—' : formatCredit(rowCredit))
+                          : sort === 'requests'
+                            ? t('{n} 次', { n: formatInt(row.requests) })
+                            : formatTokens(row.totalTokens)}
                       </span>
                     </div>
                     <div className='flex items-center gap-2 pl-[26px]'>
                       <Meter value={pct} className='flex-1' trackClassName='h-1 bg-surface-2' aria-label={`${name} ${pct.toFixed(1)}%`} />
-                      <span className='text-[11px] text-muted-foreground tabular-nums'>{pct.toFixed(1)}%</span>
+                      <span className='text-[11px] text-muted-foreground tabular-nums'>{creditUnknown ? '—' : `${pct.toFixed(1)}%`}</span>
                     </div>
                   </button>
                 )
@@ -271,6 +318,8 @@ export const SourceStatsPanel = React.memo(function SourceStatsPanel({
       </Card>
       <p className='report-source-note'>
         {t('只统计已结束的生产请求；失败请求仍计入请求数，Token 用量沿用现有成功请求口径。')}
+        {' '}
+        {t('积分只累计上游上报的有效读数；缺失读数不按 Token 估算，带 * 表示该行覆盖不完整。')}
       </p>
     </>
   )

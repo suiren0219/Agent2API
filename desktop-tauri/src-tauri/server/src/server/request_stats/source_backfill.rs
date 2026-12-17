@@ -2,7 +2,7 @@ use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 
 use super::clock::local_midnight_ms;
-use super::record::{bound_client_ip_accum, bound_model_accum, DailyEntry, ModelAccum};
+use super::record::{bound_client_ip_accum, bound_model_accum, CreditAccum, DailyEntry, ModelAccum};
 use super::report::{model_stat_key, push_account_accum, push_model_accum, push_provider_accum};
 use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, ClientIpAccum, UsageAccum, SOURCE_STATS_VERSION};
 use super::source_report::{merge_client_ip, merge_client_with_models, merge_key};
@@ -22,6 +22,15 @@ fn usage_fits(total: &DailyEntry, covered: &UsageAccum) -> bool {
         && covered.tokens <= total.tokens
 }
 
+/// 积分重叠合并：按 known 条数选择更完整的一份（不做 sum 的 max）。
+fn merge_credit(existing: &CreditAccum, incoming: &CreditAccum) -> CreditAccum {
+    if incoming.known > existing.known {
+        *incoming
+    } else {
+        *existing
+    }
+}
+
 /// 日报与保留明细会重叠，不能直接相加，也不能减少已清理明细的历史贡献。
 fn merge_usage(existing: &UsageAccum, incoming: &UsageAccum) -> UsageAccum {
     let mut merged = if incoming.token_details_requests > existing.token_details_requests {
@@ -36,6 +45,7 @@ fn merge_usage(existing: &UsageAccum, incoming: &UsageAccum) -> UsageAccum {
     merged.tokens = existing.tokens.max(incoming.tokens);
     merged.last_used_at = existing.last_used_at.max(incoming.last_used_at);
     merged.cost_usd = existing.cost_usd.max(incoming.cost_usd);
+    merged.credit = merge_credit(&existing.credit, &incoming.credit);
     if merged.requests != details_requests || merged.tokens != details_tokens {
         merged.token_details_requests = 0;
     }
@@ -50,6 +60,7 @@ fn merge_models(existing: &[ModelAccum], incoming: &[ModelAccum]) -> Vec<ModelAc
             row.tokens = row.tokens.max(model.tokens);
             row.cost_usd = row.cost_usd.max(model.cost_usd);
             row.unpriced_requests = row.unpriced_requests.max(model.unpriced_requests);
+            row.credit = merge_credit(&row.credit, &model.credit);
         } else {
             merged.push(model.clone());
         }
@@ -160,7 +171,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
     let mut stmt = conn.prepare_cached(
         "SELECT ts, model, upstream_model, provider, account_id, account_name, \
                 status, error, total_tokens, prompt_tokens, completion_tokens, \
-                cache_read_tokens, cache_creation_tokens, cost_usd, \
+                cache_read_tokens, cache_creation_tokens, cost_usd, credit, \
                 client, api_key_id, api_key_name, api_key_source, \
                 CASE WHEN client_evidence <> '' AND client_evidence <> '{}' \
                           AND instr(client_evidence, 'clientName') > 0 \
@@ -190,16 +201,17 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
         let raw_cache_read: i64 = row.get(11)?;
         let raw_cache_creation: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
         let raw_cost: Option<f64> = row.get(13)?;
-        let client: String = row.get(14)?;
-        let api_key_id: String = row.get(15)?;
-        let api_key_name: String = row.get(16)?;
-        let api_key_source: String = row.get(17)?;
-        let recorded_client_name: String = row.get(18)?;
-        let client_ip: String = row.get(19)?;
+        let raw_credit: Option<f64> = row.get(14)?;
+        let client: String = row.get(15)?;
+        let api_key_id: String = row.get(16)?;
+        let api_key_name: String = row.get(17)?;
+        let api_key_source: String = row.get(18)?;
+        let recorded_client_name: String = row.get(19)?;
+        let client_ip: String = row.get(20)?;
 
         let success = (200..300).contains(&status) && error.is_none();
         // 与 RequestEntry::normalized_for_aggregate 同口径：非成功请求清零用量与费用。
-        let (total_tokens, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, cost_usd_raw) =
+        let (total_tokens, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, cost_usd_raw, credit_raw) =
             if success {
                 (
                     raw_total.max(0),
@@ -208,10 +220,13 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
                     raw_cache_read.max(0),
                     raw_cache_creation.max(0),
                     raw_cost,
+                    raw_credit,
                 )
             } else {
-                (0, 0, 0, 0, 0, None)
+                (0, 0, 0, 0, 0, None, None)
             };
+        let credit_reading = credit_raw.filter(|v| v.is_finite() && *v >= 0.0);
+        let credit_accum = CreditAccum::from_option(credit_reading);
 
         let has_billable_tokens = prompt_tokens > 0
             || completion_tokens > 0
@@ -241,6 +256,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
             last_used_at: Some(ts),
             cost_usd: item_cost,
             unpriced_requests: item_unpriced,
+            credit: credit_accum,
         };
         let label = recorded_client_name.trim();
         let model_accum = ModelAccum {
@@ -249,6 +265,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
             tokens: total_tokens,
             cost_usd: item_cost,
             unpriced_requests: item_unpriced,
+            credit: credit_accum,
         };
         merge_client_with_models(
             &mut day.client_stats,
@@ -286,6 +303,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
         day.cache_input_tokens += prompt_tokens;
         day.cost_usd += item_cost;
         day.unpriced_requests += item_unpriced;
+        day.credit.add_request(credit_reading);
 
         push_model_accum(
             &mut day.model_tokens,
@@ -294,6 +312,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
             1,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
         push_provider_accum(
             &mut day.provider_stats,
@@ -303,6 +322,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
             total_tokens,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
         push_account_accum(
             &mut day.account_stats,
@@ -314,6 +334,7 @@ fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result
             total_tokens,
             item_cost,
             item_unpriced,
+            credit_accum,
         );
     }
 
@@ -333,6 +354,10 @@ fn apply_day_backfill(
         // 旧版断线收尾只更新明细；用量全部对齐且差额恰好为断线行时补齐日报。
         if interruption_gap(&day, recovered) {
             let mut repaired = recovered.daily.clone();
+            repaired.credit = merge_credit(&day.credit, &recovered.daily.credit);
+            repaired.credit_stats_version = day
+                .credit_stats_version
+                .max(recovered.daily.credit_stats_version);
             repaired.source_stats_version = SOURCE_STATS_VERSION;
             return daily::upsert_daily(conn, &repaired);
         }

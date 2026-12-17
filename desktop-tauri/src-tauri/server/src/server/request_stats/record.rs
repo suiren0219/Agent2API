@@ -31,6 +31,94 @@ use super::source::{ApiKeyAccum, ClientAccum, ClientIpAccum, RequestSource, SOUR
 /// `request_raw` 的留存条数上限；正文完整保存，仅淘汰最旧的记录。
 pub const MAX_RAW_ROWS: usize = 1000;
 
+/// 积分维度的回填版本（`request_daily.credit_stats_version`）。
+///
+/// 与 `SOURCE_STATS_VERSION` 同一机制：旧日报行默认 0，回填一次后写成 1，
+/// 之后不再参与回填。新增一轮积分口径修正时递增它即可。
+pub(super) const CREDIT_STATS_VERSION: i64 = 1;
+
+/// 积分覆盖累计：**可读到的积分合计 + 可读到的请求数**。
+///
+/// 报表既要回答「一共花了多少积分」，也要回答「这个数覆盖了多少条请求」。
+/// 只有一个和的话，0 会被两种完全不同的情况共用：真的花了 0，以及一条读数
+/// 都没有（全未知）。把 `known` 与 `sum` 绑在一处之后：
+///   · `known == 0` → 积分显示 `null`（未知），不是 0；
+///   · `known == requests` → 覆盖完整；
+///   · `0 < known < requests` → 部分覆盖，missing = requests - known。
+///
+/// 只有**已结束的生产请求**进入分母（`requests`）：失败、测试、进行中都不算
+/// 读数来源，但失败仍占分母。合法读数 = 成功终态（2xx 且无 error）且 `credit`
+/// 为有限非负数；上报了 0 也是合法读数，只有 `None` / 非法值才算未知。
+///
+/// 旧 JSON 兼容：字段都带 `#[serde(default)]`，v53 之前写出的日报 / 维度 JSON
+/// 缺少该结构时按 0/0 读入。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreditAccum {
+    /// 已读到的积分合计（有限非负）
+    #[serde(default)]
+    pub sum: f64,
+    /// 已读到积分的请求数（`0 <= known <= requests`）
+    #[serde(default)]
+    pub known: i64,
+}
+
+impl CreditAccum {
+    /// 从一条请求的读数构造（`None` = 这条请求没有可读积分）。
+    pub(super) fn from_option(credit: Option<f64>) -> Self {
+        match credit.filter(|value| value.is_finite() && *value >= 0.0) {
+            Some(sum) => Self { sum, known: 1 },
+            None => Self::default(),
+        }
+    }
+
+    /// 并入一条请求的积分读数。非法值 / `None` 只增加分母，不增加 known。
+    pub(super) fn add_request(&mut self, credit: Option<f64>) {
+        let item = Self::from_option(credit);
+        self.merge(&item);
+    }
+
+    /// 合并另一份累计（同一维度内的多条请求 / 多天聚合）。
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.sum += other.sum;
+        self.known += other.known;
+    }
+
+    /// 从总量里减去一组已覆盖的累计，得到「残存历史」的余量。
+    pub(super) fn residual(&self, covered: &Self) -> Self {
+        let covered_sum = if covered.sum.is_finite() && covered.sum >= 0.0 {
+            covered.sum
+        } else {
+            0.0
+        };
+        let sum = if self.sum.is_finite() && self.sum >= 0.0 {
+            (self.sum - covered_sum).max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            sum,
+            known: (self.known - covered.known).max(0),
+        }
+    }
+
+    /// 报表契约：`(credit, known, missing)`，其中 `credit` 为 `number | null`。
+    pub(super) fn coverage(&self, requests: i64) -> (Value, i64, i64) {
+        let requests = requests.max(0);
+        let known = self.known.clamp(0, requests);
+        let sum = if self.sum.is_finite() && self.sum >= 0.0 {
+            self.sum
+        } else {
+            0.0
+        };
+        let credit = if known > 0 {
+            serde_json::json!(sum)
+        } else {
+            Value::Null
+        };
+        (credit, known, requests - known)
+    }
+}
+
 /// 查询分页的默认条数与上限。
 /// 两个常量都被 `RequestStats::query_requests`（路由 `/api/stats/requests`）
 /// 与 `api::stats_api` 的 `limit` 解析使用。
@@ -457,6 +545,18 @@ impl RequestEntry {
     /// 旧数据里没有 error 字段的行按 None 载入，2xx 仍算成功（口径不变）。
     pub(super) fn is_success(&self) -> bool {
         (200..300).contains(&self.status) && self.error.is_none()
+    }
+
+    /// 这条请求的**积分读数**：只有成功终态且值合法时才有。
+    ///
+    /// 与 `normalize` 的写入侧口径同源（失败清零 / 非法值按未上报），这里再判
+    /// 一次是为了兜住旧行与手改库：报表的 `known` 只认「2xx 且无 error 且
+    /// credit 有限非负」，其余一律算未知（仍占分母）。
+    pub(super) fn credit_reading(&self) -> Option<f64> {
+        if !self.is_success() {
+            return None;
+        }
+        self.credit.filter(|value| value.is_finite() && *value >= 0.0)
     }
 
     /// 按**当前**口径归一后的副本：失败请求的 token 一律清零。
@@ -1083,6 +1183,12 @@ pub struct DailyEntry {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+    /// 当天的积分覆盖（总和 + 已读到读数的请求数）。
+    #[serde(rename = "credit", default)]
+    pub credit: CreditAccum,
+    /// 积分维度回填版本，旧行默认 0；见 [`CREDIT_STATS_VERSION`]。
+    #[serde(rename = "creditStatsVersion", default)]
+    pub credit_stats_version: i64,
 }
 
 impl DailyEntry {
@@ -1104,6 +1210,8 @@ impl DailyEntry {
             source_stats_version: SOURCE_STATS_VERSION,
             cost_usd: 0.0,
             unpriced_requests: 0,
+            credit: CreditAccum::default(),
+            credit_stats_version: CREDIT_STATS_VERSION,
         }
     }
 
@@ -1193,6 +1301,7 @@ pub(super) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
         tokens: 0,
         cost_usd: 0.0,
         unpriced_requests: 0,
+        credit: CreditAccum::default(),
     };
     let mut has_bucket_data = false;
     let mut idx = 0;
@@ -1203,6 +1312,7 @@ pub(super) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
             overflow.tokens += existing.tokens;
             overflow.cost_usd += existing.cost_usd;
             overflow.unpriced_requests += existing.unpriced_requests;
+            overflow.credit.merge(&existing.credit);
             has_bucket_data = true;
         } else {
             idx += 1;
@@ -1233,6 +1343,7 @@ pub(super) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
         overflow.tokens += item.tokens;
         overflow.cost_usd += item.cost_usd;
         overflow.unpriced_requests += item.unpriced_requests;
+        overflow.credit.merge(&item.credit);
         has_bucket_data = true;
     }
     if has_bucket_data {
@@ -1252,6 +1363,9 @@ pub struct ModelAccum {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+    /// 该模型在这份累计里的积分覆盖（旧 JSON 缺该键时按 0/0 读入）
+    #[serde(rename = "credit", default)]
+    pub credit: CreditAccum,
 }
 
 /// 单个 provider 在某天的累计（聚合行的组成部分，W4 新增）。
@@ -1276,6 +1390,9 @@ pub struct ProviderAccum {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+    /// 该 provider 在这份累计里的积分覆盖（旧 JSON 缺该键时按 0/0 读入）
+    #[serde(rename = "credit", default)]
+    pub credit: CreditAccum,
 }
 
 /// 单个账号在某天的累计（聚合行的组成部分）。
@@ -1310,6 +1427,9 @@ pub struct AccountAccum {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+    /// 该账号在这份累计里的积分覆盖（旧 JSON 缺该键时按 0/0 读入）
+    #[serde(rename = "credit", default)]
+    pub credit: CreditAccum,
 }
 
 /// 统计摘要模式（供 `/api/stats/requests` 控制聚合代价）。

@@ -974,6 +974,9 @@ impl ServerState {
             let outcome = tokio::task::spawn_blocking(move || {
                 stats.remap_model_dimension_once();
                 stats.backfill_source_dimensions();
+                // 积分回填必须排在来源回填之后：来源回填可能新建 client/key
+                // 维度，积分回填只补已有条目。
+                stats.backfill_credit_dimensions();
                 stats.backfill_pricing_once();
                 stats.prune();
             })

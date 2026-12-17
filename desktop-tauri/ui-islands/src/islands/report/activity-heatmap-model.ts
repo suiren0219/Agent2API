@@ -2,16 +2,20 @@ import { t } from '../../i18n'
 import { formatCost } from '../model-pricing'
 import {
   RANGE_LABEL,
+  coverageOf,
+  creditValue,
   dayLabel,
+  formatCredit,
   formatTokens,
   type HeatmapMonth,
   type HeatmapRangeData,
   type HeatmapWeek,
+  type MetricKind,
   type StatsDay,
   type StatsSummary,
 } from '../report-charts'
 
-export type HeatmapMetric = 'tokens' | 'requests' | 'cost'
+export type HeatmapMetric = 'tokens' | 'requests' | 'credit' | 'cost'
 export type HeatmapGranularity = 'auto' | 'day' | 'week' | 'month'
 
 export type HeatmapCell = {
@@ -20,7 +24,12 @@ export type HeatmapCell = {
   requests: number
   tokens: number
   costUsd: number
+  credit: number | null
+  creditKnown: number
+  creditMissing: number
   level: 0 | 1 | 2 | 3 | 4
+  /** 有请求但积分读数未知：画灰格，不冒充 0 */
+  unknown?: boolean
   future?: boolean
   pad?: boolean
 }
@@ -46,7 +55,7 @@ const fmtClock = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 export function readHeatmapMetric(): HeatmapMetric {
   try {
     const saved = localStorage.getItem(METRIC_STORAGE_KEY)
-    if (saved === 'tokens' || saved === 'requests' || saved === 'cost') return saved
+    if (saved === 'tokens' || saved === 'requests' || saved === 'credit' || saved === 'cost') return saved
   } catch { /* ignore */ }
   return 'tokens'
 }
@@ -67,10 +76,20 @@ export function saveHeatmapGranularity(value: HeatmapGranularity): void {
   try { localStorage.setItem(GRANULARITY_STORAGE_KEY, value) } catch { /* ignore */ }
 }
 
-export function metricOf(metric: HeatmapMetric, item: { requests: number; tokens: number; costUsd: number }): number {
+export function metricOf(
+  metric: HeatmapMetric,
+  item: { requests: number; tokens: number; costUsd: number; credit: number | null },
+): number {
   if (metric === 'requests') return item.requests
   if (metric === 'cost') return item.costUsd
+  if (metric === 'credit') return item.credit ?? 0
   return item.tokens
+}
+
+export function globalToHeatmapMetric(metric: MetricKind): HeatmapMetric {
+  if (metric === 'credit') return 'credit'
+  if (metric === 'requests') return 'requests'
+  return 'tokens'
 }
 
 function quantize(value: number, max: number): 0 | 1 | 2 | 3 | 4 {
@@ -90,6 +109,10 @@ function dayOfYear(d: Date): number {
   return Math.floor((d.getTime() - start.getTime()) / 86_400_000)
 }
 
+function emptyTotals() {
+  return { requests: 0, tokens: 0, costUsd: 0, credit: null as number | null, creditKnown: 0, creditMissing: 0 }
+}
+
 function buildFromRangeSlots(
   rangeData: HeatmapRangeData,
   rangeKey: string | undefined,
@@ -102,14 +125,18 @@ function buildFromRangeSlots(
   const stepMs = spanMs / slots
   const showClock = spanMs <= 2 * 86_400_000 + 60_000
 
-  const bySlot = new Map<number, { requests: number; tokens: number; costUsd: number }>()
+  const bySlot = new Map<number, ReturnType<typeof emptyTotals>>()
   for (const item of Array.isArray(rangeData.buckets) ? rangeData.buckets : []) {
     const idx = Math.floor(Number(item.i))
     if (!Number.isFinite(idx) || idx < 0 || idx >= slots) continue
+    const credit = creditValue(item.credit)
     bySlot.set(idx, {
       requests: Number(item.requests) || 0,
       tokens: Number(item.tokens) || 0,
       costUsd: Number(item.costUsd) || 0,
+      credit,
+      creditKnown: credit == null ? 0 : 1,
+      creditMissing: credit == null ? 1 : 0,
     })
   }
 
@@ -120,7 +147,7 @@ function buildFromRangeSlots(
 
   const cells: HeatmapCell[] = []
   for (let i = 0; i < slots; i += 1) {
-    const slot = bySlot.get(i) ?? { requests: 0, tokens: 0, costUsd: 0 }
+    const slot = bySlot.get(i) ?? emptyTotals()
     const s = new Date(startMs + i * stepMs)
     const e = new Date(startMs + (i + 1) * stepMs)
     const label = stepMs >= 86_400_000
@@ -128,13 +155,18 @@ function buildFromRangeSlots(
       : showClock
         ? `${fmtMonthDay(s)} ${fmtClock(s)} – ${fmtClock(e)}`
         : `${fmtMonthDay(s)} ${fmtClock(s)} – ${fmtMonthDay(e)} ${fmtClock(e)}`
+    const unknown = metric === 'credit' && slot.requests > 0 && slot.credit == null
     cells.push({
       key: `slot-${i}`,
       label,
       requests: slot.requests,
       tokens: slot.tokens,
       costUsd: slot.costUsd,
-      level: quantize(metricOf(metric, slot), max),
+      credit: slot.credit,
+      creditKnown: slot.creditKnown,
+      creditMissing: slot.creditMissing,
+      level: unknown ? 0 : quantize(metricOf(metric, slot), max),
+      unknown,
     })
   }
 
@@ -159,32 +191,37 @@ function buildFromDailyList(
   if (!days.length) return null
   const firstDate = parseYmd(days[0].date)
   const padFront = firstDate ? firstDate.getDay() : 0
-  const max = days.reduce((peak, day) => Math.max(peak, metricOf(metric, {
-    requests: Number(day.requests) || 0,
-    tokens: Number(day.tokens ?? day.totalTokens) || 0,
-    costUsd: Number(day.costUsd) || 0,
-  })), 0)
+  const totalsOf = (day: StatsDay) => {
+    const coverage = coverageOf(day)
+    return {
+      requests: Number(day.requests) || 0,
+      tokens: Number(day.tokens ?? day.totalTokens) || 0,
+      costUsd: Number(day.costUsd) || 0,
+      credit: creditValue(day.credit),
+      creditKnown: coverage.known,
+      creditMissing: coverage.missing,
+    }
+  }
+  const max = days.reduce((peak, day) => Math.max(peak, metricOf(metric, totalsOf(day))), 0)
 
   const cells: HeatmapCell[] = []
   for (let i = 0; i < padFront; i += 1) {
-    cells.push({ key: `pad-start-${i}`, label: '', requests: 0, tokens: 0, costUsd: 0, level: 0, pad: true })
+    cells.push({ key: `pad-start-${i}`, label: '', requests: 0, tokens: 0, costUsd: 0, credit: null, creditKnown: 0, creditMissing: 0, level: 0, pad: true })
   }
   for (const day of days) {
-    const requests = Number(day.requests) || 0
-    const tokens = Number(day.tokens ?? day.totalTokens) || 0
-    const costUsd = Number(day.costUsd) || 0
+    const totals = totalsOf(day)
     const dateStr = String(day.date || '')
+    const unknown = metric === 'credit' && totals.requests > 0 && totals.credit == null
     cells.push({
       key: dateStr || `day-${cells.length}`,
       label: dateStr ? `${dayLabel(dateStr)} · ${dateStr}` : '',
-      requests,
-      tokens,
-      costUsd,
-      level: quantize(metricOf(metric, { requests, tokens, costUsd }), max),
+      ...totals,
+      level: unknown ? 0 : quantize(metricOf(metric, totals), max),
+      unknown,
     })
   }
   while (cells.length % 7 !== 0) {
-    cells.push({ key: `pad-end-${cells.length}`, label: '', requests: 0, tokens: 0, costUsd: 0, level: 0, pad: true })
+    cells.push({ key: `pad-end-${cells.length}`, label: '', requests: 0, tokens: 0, costUsd: 0, credit: null, creditKnown: 0, creditMissing: 0, level: 0, pad: true })
   }
 
   const lastIdx = days.length - 1
@@ -203,7 +240,8 @@ export function buildPowertoolsGrid(
   metric: HeatmapMetric,
 ): PowertoolsGridView | null {
   if (!summary) return null
-  if (granularity === 'auto' && summary.heatmapRange && summary.heatmapRange.slots > 0) {
+  // 积分口径只认按天聚合（heatmapRange 分桶没有 credit 字段），回落到按天列表。
+  if (metric !== 'credit' && granularity === 'auto' && summary.heatmapRange && summary.heatmapRange.slots > 0) {
     return buildFromRangeSlots(summary.heatmapRange, summary.range, metric)
   }
   const days = Array.isArray(summary.heatmap) ? summary.heatmap : []
@@ -222,7 +260,7 @@ export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapM
   const currentYear = now.getFullYear()
   const currentWeek = Math.min(52, Math.floor(dayOfYear(now) / 7) + 1)
 
-  const map = new Map<string, { requests: number; tokens: number; costUsd: number }>()
+  const map = new Map<string, ReturnType<typeof emptyTotals>>()
   const years = new Set<number>()
 
   const sourceWeeks: HeatmapWeek[] = Array.isArray(summary.heatmapWeeks) && summary.heatmapWeeks.length > 0
@@ -244,7 +282,7 @@ export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapM
     if (!Number.isFinite(y) || y < 2000) continue
     years.add(y)
     const key = `${y}-${w}`
-    const prev = map.get(key) ?? { requests: 0, tokens: 0, costUsd: 0 }
+    const prev = map.get(key) ?? emptyTotals()
     prev.requests += Number(item.requests) || 0
     prev.tokens += Number(item.tokens) || 0
     prev.costUsd += Number(item.costUsd) || 0
@@ -264,14 +302,14 @@ export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapM
     const cells: HeatmapCell[] = []
     for (let w = 1; w <= 52; w += 1) {
       const future = year > currentYear || (year === currentYear && w > currentWeek)
-      const val = map.get(`${year}-${w}`) ?? { requests: 0, tokens: 0, costUsd: 0 }
+      const val = map.get(`${year}-${w}`) ?? emptyTotals()
+      const unknown = metric === 'credit' && val.requests > 0 && val.credit == null
       cells.push({
         key: `${year}-W${pad2(w)}`,
         label: t('{year} 年第 {week} 周', { year, week: w }),
-        requests: val.requests,
-        tokens: val.tokens,
-        costUsd: val.costUsd,
-        level: future ? 0 : quantize(metricOf(metric, val), max),
+        ...val,
+        level: future || unknown ? 0 : quantize(metricOf(metric, val), max),
+        unknown,
         future,
       })
     }
@@ -286,7 +324,7 @@ export function buildMonthlyMatrix(summary: StatsSummary | null, metric: Heatmap
   const currentYear = now.getFullYear()
   const currentMonth = now.getMonth() + 1
 
-  const map = new Map<string, { requests: number; tokens: number; costUsd: number }>()
+  const map = new Map<string, ReturnType<typeof emptyTotals>>()
   const years = new Set<number>()
 
   const sourceMonths: HeatmapMonth[] = Array.isArray(summary.heatmapMonths) && summary.heatmapMonths.length > 0
@@ -308,7 +346,7 @@ export function buildMonthlyMatrix(summary: StatsSummary | null, metric: Heatmap
     if (!Number.isFinite(y) || y < 2000) continue
     years.add(y)
     const key = `${y}-${m}`
-    const prev = map.get(key) ?? { requests: 0, tokens: 0, costUsd: 0 }
+    const prev = map.get(key) ?? emptyTotals()
     prev.requests += Number(item.requests) || 0
     prev.tokens += Number(item.tokens) || 0
     prev.costUsd += Number(item.costUsd) || 0
@@ -328,14 +366,14 @@ export function buildMonthlyMatrix(summary: StatsSummary | null, metric: Heatmap
     const cells: HeatmapCell[] = []
     for (let m = 1; m <= 12; m += 1) {
       const future = year > currentYear || (year === currentYear && m > currentMonth)
-      const val = map.get(`${year}-${m}`) ?? { requests: 0, tokens: 0, costUsd: 0 }
+      const val = map.get(`${year}-${m}`) ?? emptyTotals()
+      const unknown = metric === 'credit' && val.requests > 0 && val.credit == null
       cells.push({
         key: `${year}-${pad2(m)}`,
         label: t('{year} 年 {month} 月', { year, month: m }),
-        requests: val.requests,
-        tokens: val.tokens,
-        costUsd: val.costUsd,
-        level: future ? 0 : quantize(metricOf(metric, val), max),
+        ...val,
+        level: future || unknown ? 0 : quantize(metricOf(metric, val), max),
+        unknown,
         future,
       })
     }
@@ -349,6 +387,11 @@ export function formatMonthCellText(
   currency: 'usd' | 'cny',
   exchangeRate: number,
 ): string {
+  if (metric === 'credit') {
+    if (cell.unknown || cell.credit == null) return '—'
+    if (!(cell.credit > 0)) return '—'
+    return formatCredit(cell.credit)
+  }
   const value = metricOf(metric, cell)
   if (!(value > 0)) return '—'
   if (metric === 'cost') return formatCost(cell.costUsd, currency, exchangeRate)

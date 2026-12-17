@@ -1,24 +1,29 @@
 import * as React from 'react'
 import { Card, CardContent, CardHeader, CardTitle, Empty, Meter, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@ui'
-import { formatInt, rankRows, rankTotalText, type RankRowView, type StatsGroup } from '../report-charts'
+import { formatInt, metricShortLabel, rankRows, rankTotalText, type MetricKind, type RankRowView, type StatsGroup } from '../report-charts'
 import { formatCost, usePricingDisplay } from '../model-pricing'
 import { t } from '../../i18n'
 
 const COUNTS = [5, 10, 20, 0] as const
 
-export const RankPanel = React.memo(function RankPanel({ panelId, listId, labelId, title, tip, rows, badge, emptyText }: {
+export const RankPanel = React.memo(function RankPanel({ panelId, listId, labelId, title, tip, rows, badge, emptyText, metric = 'tokens' }: {
   panelId: string; listId: string; labelId: string; title: string; tip: string
   rows: StatsGroup[]; badge?: (row: RankRowView) => React.ReactNode; emptyText: string
+  metric?: MetricKind
 }) {
   const pricing = usePricingDisplay()
   const [count, setCount] = React.useState('5')
-  const ranked = rankRows(rows) || []
+  const ranked = rankRows(rows, metric) || []
   const shown = count === '0' ? ranked : ranked.slice(0, Number(count))
-  const tokens = (row: StatsGroup) => Number(row.totalTokens ?? row.tokens) || 0
-  const amounts = rows.map(tokens).filter(value => value > 0).sort((left, right) => right - left)
-  const total = amounts.reduce((sum, value) => sum + value, 0)
-  const share = total ? amounts.slice(0, shown.length).reduce((sum, value) => sum + value, 0) / total * 100 : 0
   const countLabel = count === '0' ? t('全部') : t('前 {n} 名', { n: count })
+  // 「前 N 名占全部用量」按当前口径计算；积分分母用已知合计，未知行不参与占比。
+  const values = rows.map(row => {
+    if (metric === 'credit') return row.credit === null || row.credit === undefined ? 0 : Number(row.credit) || 0
+    if (metric === 'requests') return Number(row.requests) || 0
+    return Number(row.totalTokens ?? row.tokens) || 0
+  })
+  const total = values.reduce((sum, value) => sum + value, 0)
+  const share = total ? ranked.slice(0, shown.length).reduce((sum, row) => sum + (row.value ?? 0), 0) / total * 100 : 0
   return <Card render={<section />} className='report-card report-rank-card' id={panelId}>
     <CardHeader className='report-card-header'>
       <CardTitle>{title}</CardTitle><span className='tip-q' data-tip={tip} />
@@ -38,16 +43,17 @@ export const RankPanel = React.memo(function RankPanel({ panelId, listId, labelI
           </div>
           <Meter value={Number.parseFloat(row.barWidth) || 0} className='report-rank-meter'
             trackClassName='report-rank-track' indicatorClassName='report-rank-fill' aria-label={row.full} />
-          <strong className='report-rank-amount' title={row.tokensText}>
-            {row.tokensText}
+          <strong className={`report-rank-amount${metric === 'credit' ? (row.unknown ? ' metric-unknown' : ' text-credit') : ''}`}
+            title={row.coverageText || `${row.valueText} ${metricShortLabel(metric)}`}>
+            {row.valueText}
             {row.costUsd > 0 ? <small className='ml-1.5 font-normal text-[var(--text-3)]'>{formatCost(row.costUsd, pricing.currency, pricing.exchangeRate)}</small> : null}
           </strong>
-          <small className='report-rank-share'>{row.percentText}</small>
+          <small className={`report-rank-share${metric === 'credit' && row.unknown ? ' metric-unknown' : ''}`}>{row.percentText}</small>
         </div>) : <Empty>{emptyText}</Empty>}
       </div>
       <div className='report-rank-footer'>
         <span>{t('前 {n} 名占全部用量 {pct}', { n: formatInt(shown.length), pct: `${Math.min(100, share).toFixed(1)}%` })}</span>
-        <span id={labelId}>{rankTotalText(rows)}</span>
+        <span id={labelId}>{rankTotalText(rows, metric)}</span>
       </div>
     </CardContent>
   </Card>

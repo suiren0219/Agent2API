@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::record::{bound_client_ip_accum, bound_model_accum, DailyEntry, ModelAccum, RequestEntry};
+use super::record::{bound_client_ip_accum, bound_model_accum, CreditAccum, DailyEntry, ModelAccum, RequestEntry};
 use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, ClientIpAccum, UsageAccum};
 use super::report::{model_breakdown_json, model_stat_key, push_model_accum, safe_rate};
 
@@ -20,6 +20,7 @@ pub(super) fn request_usage(item: &RequestEntry) -> UsageAccum {
         last_used_at: Some(item.ts),
         cost_usd,
         unpriced_requests,
+        credit: CreditAccum::from_option(item.credit_reading()),
     }
 }
 
@@ -47,6 +48,7 @@ pub(super) fn merge_client_with_models(
                 model.requests,
                 model.cost_usd,
                 model.unpriced_requests,
+                model.credit,
             );
         }
     } else {
@@ -93,6 +95,7 @@ pub(super) fn merge_key<'a>(
                 model.requests,
                 model.cost_usd,
                 model.unpriced_requests,
+                model.credit,
             );
         }
         item
@@ -113,6 +116,7 @@ pub(super) fn fold_sources(day: &mut DailyEntry, item: &RequestEntry) {
         tokens: item.total_tokens,
         cost_usd: item_cost,
         unpriced_requests: item_unpriced,
+        credit: usage.credit,
     };
     merge_client_with_models(
         &mut day.client_stats,
@@ -163,6 +167,7 @@ pub(super) fn key_label(identity: &ApiKeyIdentity) -> String {
 pub(super) fn usage_json(usage: &UsageAccum) -> Value {
     let details = usage.token_details_requests >= usage.requests
         && (usage.tokens == 0 || usage.token_details_requests > 0);
+    let (credit, credit_known, credit_missing) = usage.credit.coverage(usage.requests);
     json!({
         "requests": usage.requests,
         "success": usage.successful,
@@ -177,6 +182,9 @@ pub(super) fn usage_json(usage: &UsageAccum) -> Value {
         "lastUsedAt": usage.last_used_at,
         "costUsd": usage.cost_usd,
         "unpricedRequests": usage.unpriced_requests,
+        "credit": credit,
+        "creditKnownRequests": credit_known,
+        "creditMissingRequests": credit_missing,
     })
 }
 
@@ -222,6 +230,7 @@ fn remainder(day: &DailyEntry, usages: impl Iterator<Item = UsageAccum>) -> Usag
         tokens: (day.tokens - covered.tokens).max(0),
         cost_usd: (day.cost_usd - covered.cost_usd).max(0.0),
         unpriced_requests: (day.unpriced_requests - covered.unpriced_requests).max(0),
+        credit: day.credit.residual(&covered.credit),
         ..Default::default()
     }
 }
@@ -370,6 +379,7 @@ fn build_source_details(
     let detail = key
         .and_then(|filter| keys.iter().find(|item| item.identity.filter_value() == filter))
         .map(|item| {
+            let (credit, credit_known, credit_missing) = item.usage.credit.coverage(item.usage.requests);
             json!({
                 "filterValue": item.identity.filter_value(),
                 "label": key_label(&item.identity),
@@ -377,6 +387,9 @@ fn build_source_details(
                 "totalTokens": item.usage.tokens,
                 "costUsd": item.usage.cost_usd,
                 "unpricedRequests": item.usage.unpriced_requests,
+                "credit": credit,
+                "creditKnownRequests": credit_known,
+                "creditMissingRequests": credit_missing,
                 "detailsComplete": item.clients.iter().map(|c| c.usage.requests).sum::<i64>() == item.usage.requests,
                 "clients": build_clients(&item.clients),
                 "models": model_rows(&item.models),
@@ -388,6 +401,9 @@ fn build_source_details(
                     "filterValue": filter,
                     "requests": 0,
                     "totalTokens": 0,
+                    "credit": null,
+                    "creditKnownRequests": 0,
+                    "creditMissingRequests": 0,
                     "detailsComplete": true,
                     "clients": [],
                     "models": [],
@@ -512,11 +528,17 @@ pub(super) fn source_detail_only(
 fn model_rows(models: &[ModelAccum]) -> Vec<Value> {
     let mut rows: Vec<_> = models.iter().filter(|item| item.requests > 0 || item.tokens > 0).collect();
     rows.sort_by(|left, right| right.tokens.cmp(&left.tokens).then(right.requests.cmp(&left.requests)).then(left.model.cmp(&right.model)));
-    rows.into_iter().map(|item| json!({
-        "model": item.model, "label": if item.model.is_empty() { "未知模型" } else { &item.model },
-        "requests": item.requests, "totalTokens": item.tokens,
-        "costUsd": item.cost_usd, "unpricedRequests": item.unpriced_requests,
-    })).collect()
+    rows.into_iter().map(|item| {
+        let (credit, credit_known, credit_missing) = item.credit.coverage(item.requests);
+        json!({
+            "model": item.model, "label": if item.model.is_empty() { "未知模型" } else { &item.model },
+            "requests": item.requests, "totalTokens": item.tokens,
+            "costUsd": item.cost_usd, "unpricedRequests": item.unpriced_requests,
+            "credit": credit,
+            "creditKnownRequests": credit_known,
+            "creditMissingRequests": credit_missing,
+        })
+    }).collect()
 }
 
 pub(super) fn source_breakdown(day: &DailyEntry) -> (Vec<Value>, Vec<Value>) {
@@ -542,12 +564,14 @@ pub(super) fn day_usage(day: &DailyEntry) -> UsageAccum {
     usage.tokens = day.tokens;
     usage.cost_usd = day.cost_usd;
     usage.unpriced_requests = day.unpriced_requests;
+    usage.credit = day.credit;
     usage
 }
 
 pub(super) fn all_model_rows(models: &[ModelAccum]) -> Vec<Value> {
     let mut rows = model_breakdown_json(models);
     for item in models.iter().filter(|item| item.requests > 0 && item.tokens == 0) {
+        let (credit, credit_known, credit_missing) = item.credit.coverage(item.requests);
         rows.push(json!({
             "model": item.model,
             "label": if item.model.is_empty() { "未知模型" } else { &item.model },
@@ -555,6 +579,9 @@ pub(super) fn all_model_rows(models: &[ModelAccum]) -> Vec<Value> {
             "requests": item.requests,
             "costUsd": item.cost_usd,
             "unpricedRequests": item.unpriced_requests,
+            "credit": credit,
+            "creditKnownRequests": credit_known,
+            "creditMissingRequests": credit_missing,
         }));
     }
     rows

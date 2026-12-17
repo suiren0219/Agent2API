@@ -423,7 +423,15 @@ pub fn is_reserved(key: &str) -> bool {
 /// v49 引入 `log_cleared` 列后，请求日志的总数、分页、分项计数与 5 组下拉筛选
 /// `GROUP BY` 均附带 `WHERE log_cleared = 0`，将 `log_cleared` 作为尾列补入 13 个
 /// 请求日志索引，恢复纯覆盖索引扫描（零回表）并保持非 `log_cleared` 查询完全兼容。
-pub const SCHEMA_VERSION: i64 = 52;
+/// ── 版本 53：request_daily 补积分日总量 / 已知读数请求数 / 回填版本 ──
+/// 报表的总积分不再对 `requests` 明细求 SUM（明细被清理/裁剪后历史积分会缩水），
+/// 改为持久化的按天汇总：
+///   · `credit_sum`：当天已读到的积分合计；
+///   · `credit_known_requests`：其中有合法读数的请求数（0 是合法读数，NULL 不是）；
+///   · `credit_stats_version`：积分维度回填版本，旧行默认 0，由
+///     `request_stats::credit_backfill` 按仍保留的明细补一次后写成 1。
+/// 迁移幂等：三列任一已存在则跳过对应 ALTER；v26..v52 迁移不受影响。
+pub const SCHEMA_VERSION: i64 = 53;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1186,8 +1194,37 @@ fn apply_version(
         50 => v50_upgrade_request_client_ip(conn),
         51 => v51_upgrade_report_perf(conn),
         52 => conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql")),
+        53 => v53_upgrade_request_credit_columns(conn),
         _ => Ok(()),
     }
+}
+
+/// 版本 53：为 `request_daily` 补积分持久化三列（幂等：列已存在则跳过）。
+fn v53_upgrade_request_credit_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (name, ddl) in [
+        (
+            "credit_sum",
+            "ALTER TABLE request_daily ADD COLUMN credit_sum REAL NOT NULL DEFAULT 0;",
+        ),
+        (
+            "credit_known_requests",
+            "ALTER TABLE request_daily ADD COLUMN credit_known_requests INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "credit_stats_version",
+            "ALTER TABLE request_daily ADD COLUMN credit_stats_version INTEGER NOT NULL DEFAULT 0;",
+        ),
+    ] {
+        let has_col: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('request_daily') WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )?;
+        if has_col == 0 {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
 }
 
 /// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。

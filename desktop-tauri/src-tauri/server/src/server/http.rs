@@ -624,11 +624,12 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // ── 对话链路的四条入口（chat/completions / responses / messages /
         // messages/count_tokens）原本挂在这里，拆端口时挪进了
         // [`gateway_router`]（都查 API Key，转发语义归网关面）；
-        // /v1/models 那条免鉴权探针同去。同端口形态经 `router()` 合并，
+        // /v1/models 那条当时仍免鉴权，2026-11-19 起也查 Key 了（见
+        // gateway_router）。同端口形态经 `router()` 合并，
         // 行为与拆分前逐字一致。
         // 手动刷新模型清单（网关页按钮）：它会**真打上游**（各家的模型目录接口），
-        // 所以和 /v1/chat/completions 一样必须过 API Key；GET /v1/models 那条
-        // 免鉴权的只读探针不受影响（两者是不同的东西，见 api::models 模块头）。
+        // 所以和 /v1/chat/completions 一样必须过 API Key；GET /v1/models 现在
+        // 与它同口径（2026-11-19 收紧，见 api::models 模块头）。
         // 永远返回 2xx：逐家结果自己表达成败，理由见该模块头
         .route("/api/models/refresh", post(api::models::refresh_models))
         // 模型管理（启停 / 隐藏 / 映射）与网关 Key 列表：都是写配置的管理接口，挂 protected
@@ -1207,9 +1208,11 @@ fn inference_body_limit<S: Clone + Send + Sync + 'static>(
 /// OpenAI 兼容端点，没有任何管理界面与管理 API；想收敛暴露面，防火墙 /
 /// compose 只映射这个端口即可。同端口形态经 [`router`] 与管理面合并。
 pub fn gateway_router(state: ServerState) -> Router {
-    // /health（壳侧就绪探测与部署探活）与 /v1/models 免鉴权：
-    // /v1/models 是只读探针，Node 版就不查 API Key —— OpenAI 客户端常在
-    // 配置 key 之前先拉模型列表（README 也把 /v1/models 列在免鉴权探针里）。
+    // /health（壳侧就绪探测与部署探活）保持免鉴权；/v1/models 原是免鉴权
+    // 只读探针（Node 版就不查 API Key），2026-11-19 起收紧为强制鉴权
+    // （本地修复，渗透测试 finding #79：匿名可枚举全部模型的供应商 / 计费
+    // 倍率 / 上下文与能力位，属信息泄露）—— 挪进下面的 guarded，与
+    // chat/completions 同一把 Key 闸门。
     //
     // ── 为什么 /health 单独一个路由、且无条件带 CORS ────────────
     // 手机 APK 的「添加服务器」要先打一发 /health 确认地址填对了（见
@@ -1225,7 +1228,6 @@ pub fn gateway_router(state: ServerState) -> Router {
         .with_state(state.clone());
 
     let open = Router::new()
-        .route("/v1/models", get(api::chat::list_models))
         .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
         .route("/v1beta/models", get(api::gemini::list_models))
         .route("/v1/images/files/{id}", get(api::images::download))
@@ -1263,6 +1265,9 @@ pub fn gateway_router(state: ServerState) -> Router {
     // 对应能力，这里给带 `estimated: true` 的估算（见该函数说明）—— 给 404
     // 会让客户端按「网关不支持」处理，比一个粗略数字更糟。
     let inference = Router::new()
+        // `/v1/models` 与对话入口同一把 Key 闸门（本地安全补丁）：匿名或无效 Key
+        // 返回 401，有效 Key 按原有白名单返回模型清单。
+        .route("/v1/models", get(api::chat::list_models))
         .route("/v1/chat/completions", post(api::chat::chat_completions))
         .route("/openai/v1/chat/completions", post(api::chat::chat_completions))
         .route("/api/chat", post(api::ollama::chat))
@@ -1564,7 +1569,8 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
 
 /// 模型调用必须携带有效网关 Key，管理员会话不能代替模型鉴权。
 /// 管理接口另认可管理员会话；受限 Key 没有管理权限。
-/// `/v1/models` 是独立的只读探针：不带 Key 可读取，携带 Key 时必须有效。
+/// `/v1/models` 同查 API Key（2026-11-19 收紧，finding #79）：以前允许匿名
+/// 读取全量模型清单，现在与对话入口同口径 —— 不带或无效 Key 一律 401。
 async fn require_api_key(mut request: Request, next: Next) -> Response {
     if let Some(axum::extract::ConnectInfo(addr)) = request
         .extensions()

@@ -3,7 +3,10 @@ import {
   Button, Card, CardContent, CardHeader, CardTitle, Empty, Label,
   Popover, PopoverContent, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Switch,
 } from '@ui'
-import { DEFAULT_DONUT_SETTINGS, DONUT_THRESHOLDS, donutView, formatInt, type DonutSettings, type DonutView, type StatsGroup } from '../report-charts'
+import {
+  DEFAULT_DONUT_SETTINGS, DONUT_THRESHOLDS, donutView, formatInt, metricEmptyText,
+  metricShortLabel, type DonutSettings, type DonutView, type MetricKind, type StatsGroup,
+} from '../report-charts'
 import { UsageDonut } from './report-recharts'
 import { t } from '../../i18n'
 import { buildMergeOptionItems, type MergeKind, type MergeRules } from './report-merge'
@@ -13,6 +16,14 @@ const SETTINGS_KEY = 'workbuddy-desktop-report-donut-settings'
 const TIP_GROUPING = t('合并只作用于饼图。低于阈值的扇区归入“其他”，右侧列表完整保留每个项目，总量和占比不变。')
 const TIP_MODELS = t('按 Token 用量从多到少排列，扇区角度表示占比。占比不低于 3% 的扇区显示百分比，所有项目的完整读数保留在右侧列表与悬停提示中。')
 const TIP_PROVIDERS = t('所选范围内每个提供商各消耗了多少 Token，按用量从多到少排，扇区角度即占比。同一个模型名可能有多家都能提供，网关按设置页「转发路由」的优先级依次尝试，所以占比也反映了实际落到谁身上。中心是这一维的合计（等于概览里的总 Token），右侧每行给出该提供商的 Token 用量与百分比。「未知」是指那批请求没记下承载它的提供商 —— 主要是记录提供商这个功能上线之前的旧明细，其次是请求在选定上游之前就失败了。')
+
+/** 排行 / 饼图的说明跟着口径走：Token 口径保留逐维细节，其它口径先讲清百分比分母。 */
+function metricDonutTip(base: string, metric: MetricKind): string {
+  if (metric === 'tokens') return base
+  return t('当前按{metric}口径统计这一维的构成：扇形角度与百分比按当前口径的合计计算。积分只画有读数的正数，缺少读数会单独说明。', {
+    metric: metricShortLabel(metric),
+  })
+}
 
 function readSettings(): DonutSettings {
   try {
@@ -32,9 +43,9 @@ function MergeIcon() {
   </svg>
 }
 
-function DonutPanel({ panelId, listId, title, tip, view, ariaLabel, itemLabel, countText, emptyText, action }: {
+function DonutPanel({ panelId, listId, title, tip, view, ariaLabel, itemLabel, countText, emptyText, metric, action }: {
   panelId: string; listId: string; title: string; tip: string; ariaLabel: string; itemLabel: string
-  view: DonutView | null; countText: string; emptyText: string
+  view: DonutView | null; countText: string; emptyText: string; metric: MetricKind
   action?: React.ReactNode
 }) {
   return <Card render={<section />} className='report-card report-donut-card' id={panelId}>
@@ -45,6 +56,8 @@ function DonutPanel({ panelId, listId, title, tip, view, ariaLabel, itemLabel, c
     </CardHeader>
     <CardContent className='report-donut-content'><div id={listId}>
       {view ? <UsageDonut view={view} ariaLabel={ariaLabel} itemLabel={itemLabel} /> : <Empty>{emptyText}</Empty>}
+      {view && metric === 'credit' && view.coverageText
+        ? <div className='report-chart-note'>{view.coverageText} {t('扇形与百分比按已知积分合计计算。')}</div> : null}
     </div></CardContent>
   </Card>
 }
@@ -59,6 +72,7 @@ export const ReportUsageDonuts = React.memo(function ReportUsageDonuts({
   onModelMergeRulesChange,
   onProviderMergeRulesChange,
   lookupProviderLabel,
+  metric = 'tokens',
 }: {
   models: StatsGroup[] | null
   providers: StatsGroup[] | null
@@ -69,6 +83,7 @@ export const ReportUsageDonuts = React.memo(function ReportUsageDonuts({
   onModelMergeRulesChange: (next: MergeRules) => void
   onProviderMergeRulesChange: (next: MergeRules) => void
   lookupProviderLabel?: (id: string) => string | undefined
+  metric?: MetricKind
 }) {
   const [settings, setSettings] = React.useState<DonutSettings>(readSettings)
   const [mergeDialogKind, setMergeDialogKind] = React.useState<MergeKind | null>(null)
@@ -81,8 +96,8 @@ export const ReportUsageDonuts = React.memo(function ReportUsageDonuts({
       return next
     })
   }
-  const modelView = donutView(models || undefined, t('未知模型'), settings)
-  const providerView = donutView(providers || undefined, t('未知'), settings)
+  const modelView = donutView(models || undefined, t('未知模型'), settings, metric)
+  const providerView = donutView(providers || undefined, t('未知'), settings, metric)
   const modelRuleCount = Object.keys(modelMergeRules).length
   const providerRuleCount = Object.keys(providerMergeRules).length
 
@@ -99,7 +114,7 @@ export const ReportUsageDonuts = React.memo(function ReportUsageDonuts({
   if (!models && !providers) return null
   return <section className='report-donut-section' aria-label={t('用量分布')}>
     <div className='report-section-heading'>
-      <div><h2>{t('用量分布')}</h2><span>{t('按 Token 统计')}</span></div>
+      <div><h2>{t('用量分布')}</h2><span>{t('按 {metric} 统计', { metric: metricShortLabel(metric) })}</span></div>
       <Popover><PopoverTrigger render={<Button variant='ghost' size='sm' className='report-donut-settings-button' />}>
         <svg width='14' height='14' viewBox='0 0 16 16' fill='none' aria-hidden='true'><path d='M2 4h12M2 12h12M6 2v4M10 10v4' stroke='currentColor' strokeWidth='1.5' strokeLinecap='round' /></svg>
         {settings.enabled ? t('饼图小于 {threshold}% 归入其他', { threshold: settings.threshold }) : t('饼图不合并小项')}
@@ -121,19 +136,23 @@ export const ReportUsageDonuts = React.memo(function ReportUsageDonuts({
     </div>
     <div className='report-donut-grid'>
       {models ? <DonutPanel panelId='report-models-panel' listId='report-models-donut'
-        title={t('模型用量')} tip={TIP_MODELS} ariaLabel={t('模型用量占比')} itemLabel={t('模型')} view={modelView}
+        title={t('模型用量')} tip={metricDonutTip(TIP_MODELS, metric)} ariaLabel={t('模型用量占比')} itemLabel={t('模型')}
+        view={modelView} metric={metric}
         action={<Button type='button' variant='ghost' size='xs' className='report-merge-trigger' onClick={() => setMergeDialogKind('model')}>
           <MergeIcon />
           {modelRuleCount > 0 ? t('合并管理（{n}）', { n: formatInt(modelRuleCount) }) : t('合并管理')}
         </Button>}
-        countText={t('{n} 个模型', { n: formatInt(modelView?.count || 0) })} emptyText={t('所选范围内还没有模型用量')} /> : null}
+        countText={t('{n} 个模型', { n: formatInt(modelView?.count || 0) })}
+        emptyText={metricEmptyText(models, metric, t('所选范围内还没有模型用量'))} /> : null}
       {providers ? <DonutPanel panelId='report-providers-pie-panel' listId='report-providers-donut'
-        title={t('提供商用量')} tip={TIP_PROVIDERS} ariaLabel={t('提供商用量占比')} itemLabel={t('提供商')} view={providerView}
+        title={t('提供商用量')} tip={metricDonutTip(TIP_PROVIDERS, metric)} ariaLabel={t('提供商用量占比')} itemLabel={t('提供商')}
+        view={providerView} metric={metric}
         action={<Button type='button' variant='ghost' size='xs' className='report-merge-trigger' onClick={() => setMergeDialogKind('provider')}>
           <MergeIcon />
           {providerRuleCount > 0 ? t('合并管理（{n}）', { n: formatInt(providerRuleCount) }) : t('合并管理')}
         </Button>}
-        countText={t('{n} 家提供商', { n: formatInt(providerView?.count || 0) })} emptyText={t('所选范围内还没有提供商用量')} /> : null}
+        countText={t('{n} 家提供商', { n: formatInt(providerView?.count || 0) })}
+        emptyText={metricEmptyText(providers, metric, t('所选范围内还没有提供商用量'))} /> : null}
     </div>
     <p className='report-distribution-note'>{TIP_GROUPING}</p>
     <ReportMergeDialog

@@ -1,8 +1,8 @@
 //! 对话链路路由（对照 server.mjs 466-560、956-961 行逐条实现）。
 //!
 //!   POST /v1/chat/completions   protected（Node 版这条查 API Key）
-//!   GET  /v1/models             public（Node 版这条**不查** API Key ——
-//!                               它是只读探针，客户端启动时常在配 key 之前调用）
+//!   GET  /v1/models             protected（Node 版原为免鉴权只读探针；
+//!                               2026-11-19 起与对话入口同查 API Key，见 list_models）
 //!
 //! 另外两条协议入口（`/v1/responses`、`/v1/messages`）在 `api::protocol` 里，
 //! 它们与本文件共用 `api::pipeline` 的公共管道（模型解析 / 记账 / 响应构造），
@@ -369,7 +369,9 @@ pub async fn chat_completions(
     }
 }
 
-/// GET /v1/models —— 免鉴权（Node 版这条没调 checkApiKey）。
+/// GET /v1/models —— 查 API Key（2026-11-19 收紧，finding #79；Node 版这条
+/// 原没调 checkApiKey，匿名可枚举全量模型与计费倍率，属信息泄露）。路由挂在
+/// `require_api_key` 之后，到这里 Key 必已有效（与 chat/completions 同一口径）。
 ///
 /// 响应体来自**聚合模型目录**（Agent2API 改造 §4.4）：合并「当前有可用账号」
 /// 的各 provider 清单，同名去重（保留注册表顺序靠前的那家），OpenAI 响应结构不变。
@@ -380,8 +382,8 @@ pub async fn chat_completions(
 /// 句柄是 `Clone` 的轻量 Arc，且绝不在持锁时做网络请求（这是本项目的硬约束，
 /// 聚合层只调 `accounts_for_provider` 做一次文件读取）。
 ///
-/// `/v1/models` 不消耗模型额度，未携带 Key 时可读取公开清单。
-/// 携带 Key 时必须有效，列表按同一份鉴权结果的白名单过滤。
+/// `/v1/models` 不消耗模型额度；Key 必须有效（`require_api_key` 已保证），
+/// 列表按同一份鉴权结果的白名单过滤。
 pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
         match super::model_access::authenticate(&headers, "") {

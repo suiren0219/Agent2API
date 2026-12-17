@@ -1,11 +1,15 @@
 import * as React from 'react'
 import { Tooltip, TooltipContent, TooltipProvider } from '@ui'
 import type { TooltipContentProps } from 'recharts'
-import { dayLabel, formatInt, formatPercent, formatSpeedRate, formatTokens, formatUsagePercent, hourText, type DonutDatum, type StatsUsage } from '../report-charts'
+import {
+  coverageTextOf, dayLabel, formatCredit, formatInt, formatPercent, formatSpeedRate, formatTokens,
+  formatUsagePercent, hourText, metricLabel,
+  type CoverageState, type DonutDatum, type MetricKind, type StatsUsage,
+} from '../report-charts'
 import { t } from '../../i18n'
-import type { CacheTrendRow, DailyTrendRow, ModelSlice } from './chart-data'
+import type { CacheTrendRow, CompareRow, DailyTrendRow, MetricSlice } from './chart-data'
 import { measured } from './usage-data'
-import { formatCredit, type CreditPoint } from './credit-data'
+import type { CreditPoint } from './credit-data'
 
 export type ChartTooltipProps = Pick<TooltipContentProps, 'active' | 'payload' | 'coordinate'> & {
   container: React.RefObject<HTMLDivElement | null>
@@ -76,34 +80,91 @@ function TokenSummary({ row, cache = true }: { row: StatsUsage; cache?: boolean 
   </div>
 }
 
-function Breakdown({ rows, total, label, requests = false }: { rows: ModelSlice[]; total: number; label: string; requests?: boolean }) {
-  const ordered = [...rows].sort((left, right) => right.tokens - left.tokens)
-  const rest = ordered.slice(8)
-  const restValue = rest.reduce((sum, row) => sum + row.tokens, 0)
-  const value = (tokens: number) => requests ? <strong>{formatInt(tokens)}</strong> : <TokenValue value={tokens} compact={false} />
-  const share = (tokens: number) => total > 0 ? formatUsagePercent(tokens / total) : '—'
-  return <div className='report-tooltip-breakdown'>
-    <div className='report-tooltip-section-title'><span>{label} · {t('{n} 项', { n: formatInt(rows.length) })}</span>
-      <span>{requests ? t('请求数') : t('Token')}</span><span>{t('占比')}</span></div>
-    {ordered.slice(0, 8).map(row => <div className='report-tooltip-model' key={row.name}>
-      <span className='report-tooltip-name' title={row.name}><i style={{ background: row.fill }} /><span>{row.name}</span></span>
-      {value(row.tokens)}<small>{share(row.tokens)}</small>
-    </div>)}
-    {rest.length ? <div className='report-tooltip-model report-tooltip-rest'>
-      <span>{t('其余 {n} 项', { n: formatInt(rest.length) })}</span>{value(restValue)}<small>{share(restValue)}</small>
-    </div> : null}
-  </div>
+/* ─── 三口径通用读数（积分 unknown 保持灰色「—」，不冒充 0） ─── */
+
+function MetricValue({ value, metric }: { value: number | null; metric: MetricKind }) {
+  if (value == null) {
+    return <b className='report-chart-tooltip-value metric-unknown'>—</b>
+  }
+  if (metric === 'credit') {
+    return <b className='report-chart-tooltip-value text-credit'>{formatCredit(value)}</b>
+  }
+  if (metric === 'requests') {
+    return <b className='report-chart-tooltip-value'>{formatInt(value)}</b>
+  }
+  return <TokenValue value={value} />
 }
 
-export function DailyTooltip(props: ChartTooltipProps & { metric?: 'tokens' | 'requests'; breakdownLabel?: string }) {
+function TooltipRow({ name, value, fill, unknown = false }: {
+  name: string; value: React.ReactNode; fill?: string; unknown?: boolean
+}) {
+  return (
+    <div className={`report-tooltip-row${unknown ? ' metric-unknown' : ''}`}>
+      {fill ? <span className='report-tooltip-dot' style={{ background: fill }} /> : null}
+      <span className='report-tooltip-name'>{name}</span>
+      {value}
+    </div>
+  )
+}
+
+function CoverageLine({ state }: { state: CoverageState }) {
+  if (state.total === 0 || (state.known > 0 && state.missing === 0 && !state.unknown)) return null
+  return <div className='report-tooltip-note'>{coverageTextOf(state)}</div>
+}
+
+function ModelRows({ rows, metric }: { rows: MetricSlice[]; metric: MetricKind }) {
+  // 积分口径要把 unknown 行也列出来（显示 —），不能因为「没有数值」就藏掉；
+  // Token / 请求口径仍只列有读数的行。
+  const visible = rows.filter(row => metric === 'credit' ? (row.value ?? 0) > 0 || row.value == null : (row.value ?? 0) > 0)
+  const hidden = rows.length - visible.length
+  return (
+    <>
+      {visible.length ? <div className='report-tooltip-breakdown' /> : null}
+      {visible.slice(0, 12).map(row => (
+        <TooltipRow name={row.name} fill={row.fill} key={row.id} unknown={row.value == null}
+          value={<MetricValue value={row.value} metric={metric} />} />
+      ))}
+      {hidden > 0 ? <div className='report-tooltip-note'>{t('…另有 {n} 项为零或缺少读数', { n: hidden })}</div> : null}
+    </>
+  )
+}
+
+export function DailyTooltip(props: ChartTooltipProps & { metric?: MetricKind; breakdownLabel?: string }) {
+  const metric: MetricKind = props.metric || 'tokens'
   const row = props.payload?.find(item => item.payload)?.payload as DailyTrendRow | undefined
   if (!props.active || !row) return null
   return <ChartTooltip {...props}>
     <div className='report-tooltip-title'>{dayLabel(row.date)}<span>{row.date}</span></div>
+    <TooltipRow name={metricLabel(metric)} value={<MetricValue value={row.totalValue} metric={metric} />} />
+    {metric !== 'requests' ? (
+      <TooltipRow name={t('总请求数')} value={<b className='report-tooltip-value'>{formatInt(row.requests)}</b>} />
+    ) : null}
+    {metric === 'credit' ? <CoverageLine state={{
+      known: row.known, missing: row.missing, total: row.known + row.missing,
+      partial: row.known > 0 && row.missing > 0,
+      unknown: false,
+      readingUnknown: row.totalValue == null,
+    }} /> : null}
     <TokenSummary row={row.usage} />
-    <Breakdown rows={row.models} total={row.total} label={props.breakdownLabel || t('模型分布')} requests={props.metric === 'requests'} />
+    <ModelRows rows={row.slices} metric={metric} />
     {row.usage.tokenDetailsComplete === false ? <p className='report-tooltip-note'>{t('历史明细不完整，输入、输出与缓存读数无法恢复')}</p> : null}
     <p className='report-tooltip-note'>{t('缓存读取属于输入，不重复计入总 Token')}</p>
+  </ChartTooltip>
+}
+
+export function CompareTooltip(props: ChartTooltipProps & { metric: MetricKind }) {
+  const row = props.payload?.find(item => item.payload)?.payload as CompareRow | undefined
+  if (!props.active || !row) return null
+  return <ChartTooltip {...props} compact>
+    <div className='report-tooltip-title'>{row.full}</div>
+    <TooltipRow name={metricLabel(props.metric)} unknown={row.unknown}
+      value={<MetricValue value={row.value} metric={props.metric} />} />
+    <TooltipRow name={t('占比')} unknown={row.unknown}
+      value={<b className='report-tooltip-value'>{row.share == null ? '—' : formatUsagePercent(row.share)}</b>} />
+    {props.metric !== 'requests' ? (
+      <TooltipRow name={t('总请求数')} value={<b className='report-tooltip-value'>{formatInt(row.requests)}</b>} />
+    ) : null}
+    {props.metric === 'credit' ? <CoverageLine state={row.coverage} /> : null}
   </ChartTooltip>
 }
 
@@ -117,7 +178,8 @@ export function CreditTooltip({ row, ...props }: ChartTooltipProps & { row?: Cre
   </ChartTooltip>
 }
 
-export function CacheTooltip(props: ChartTooltipProps) {
+export function CacheTooltip(props: ChartTooltipProps & { metric?: MetricKind }) {
+  const metric: MetricKind = props.metric || 'tokens'
   const row = props.payload?.find(item => item.payload)?.payload as CacheTrendRow | undefined
   if (!props.active || !row) return null
   const end = `${String(Number(row.hour.slice(11, 13)) + 1).padStart(2, '0')}:00`
@@ -133,19 +195,28 @@ export function CacheTooltip(props: ChartTooltipProps) {
           <span>{row.speedSamples > 0 ? t('{n} 条流式请求', { n: formatInt(row.speedSamples) }) : t('无有效流式测速')}</span>
         </div>
       ) : null}
-      <TokenSummary row={row.usage} cache={false} />
-      <Breakdown rows={row.models} total={row.totalTokens ?? 0} label={t('模型分布')} />
+      <TokenSummary row={row.usageSummary} cache={false} />
+      <TooltipRow name={metricLabel(metric)} value={<MetricValue value={row.usage} metric={metric} />} />
+      {metric !== 'requests' ? (
+        <TooltipRow name={t('总请求数')} value={<b className='report-tooltip-value'>{formatInt(row.requests)}</b>} />
+      ) : null}
+      {metric === 'credit' ? <CoverageLine state={row.coverage} /> : null}
+      <ModelRows rows={row.models} metric={metric} />
     </> : <p className='report-tooltip-note'>{t('无数据')}</p>}
   </ChartTooltip>
 }
 
-export function DonutTooltip(props: ChartTooltipProps) {
+export function DonutTooltip(props: ChartTooltipProps & { metric?: MetricKind }) {
+  const metric: MetricKind = props.metric || 'tokens'
   const row = props.payload?.find(item => item.payload)?.payload as DonutDatum | undefined
   if (!props.active || !row) return null
   return <ChartTooltip {...props} compact>
     <div className='report-tooltip-title'>{row.name}<span>{formatUsagePercent(row.percentage)}</span></div>
-    <DataRow label={t('Token')}><TokenValue value={row.tokens} /></DataRow>
+    <TooltipRow name={metricLabel(metric)} unknown={row.unknown}
+      value={<MetricValue value={row.value} metric={metric} />} />
     <DataRow label={t('总请求数')}><strong>{formatInt(row.requests)}</strong></DataRow>
+    {metric === 'credit' && row.coverageText
+      ? <p className='report-tooltip-note'>{row.coverageText}</p> : null}
     {row.mergedSources ? <p className='report-tooltip-note'>{t('已合并：{sources}', { sources: row.mergedSources.join('、') })}</p> : null}
     {row.members ? <p className='report-tooltip-note'>{t('仅在饼图合并，右侧列表完整保留每个项目')}</p> : null}
   </ChartTooltip>

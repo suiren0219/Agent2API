@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use super::clock::{date_key, now_ms};
 pub(super) use super::cache_report::{cache_trend_24h, SummaryRow};
-use super::record::{AccountAccum, DailyEntry, ModelAccum, ProviderAccum, RequestEntry};
+use super::record::{AccountAccum, CreditAccum, DailyEntry, ModelAccum, ProviderAccum, RequestEntry};
 
 /// 未知 provider 的展示名（`id` 为空串的那一组：旧版本写出的明细、
 /// 以及「一次都没发出去就失败」的请求）。前端也会用同样的文案做降级显示。
@@ -145,6 +145,8 @@ pub(super) struct RangeTotals {
     pub cost_usd: f64,
     pub unpriced_requests: i64,
     pub active_days: i64,
+    /// 区间总积分覆盖（五个维度与 overview 同一分母）
+    pub credit: CreditAccum,
     pub model_totals: Vec<ModelAccum>,
     pub provider_totals: Vec<ProviderAccum>,
     pub account_totals: Vec<AccountAccum>,
@@ -164,6 +166,7 @@ pub(super) fn range_totals(
         cost_usd: 0.0,
         unpriced_requests: 0,
         active_days: 0,
+        credit: CreditAccum::default(),
         model_totals: Vec::new(),
         provider_totals: Vec::new(),
         account_totals: Vec::new(),
@@ -178,6 +181,7 @@ pub(super) fn range_totals(
         totals.tokens += day.tokens;
         totals.cost_usd += day.cost_usd;
         totals.unpriced_requests += day.unpriced_requests;
+        totals.credit.merge(&day.credit);
         // activeDays 只数**区间内**有请求的天数（补零的日子不算「活跃」）
         if day.requests > 0 {
             totals.active_days += 1;
@@ -189,6 +193,7 @@ pub(super) fn range_totals(
                 target.requests += acc.requests;
                 target.cost_usd += acc.cost_usd;
                 target.unpriced_requests += acc.unpriced_requests;
+                target.credit.merge(&acc.credit);
             } else {
                 model_index.insert(acc.model.as_str(), totals.model_totals.len());
                 totals.model_totals.push(acc.clone());
@@ -203,6 +208,7 @@ pub(super) fn range_totals(
                 acc.tokens,
                 acc.cost_usd,
                 acc.unpriced_requests,
+                acc.credit,
             );
         }
         for acc in &day.account_stats {
@@ -216,6 +222,7 @@ pub(super) fn range_totals(
                 acc.tokens,
                 acc.cost_usd,
                 acc.unpriced_requests,
+                acc.credit,
             );
         }
     }
@@ -226,6 +233,10 @@ pub(super) fn range_totals(
     let covered_tokens: i64 = totals.provider_totals.iter().map(|item| item.tokens).sum();
     let covered_cost: f64 = totals.provider_totals.iter().map(|item| item.cost_usd).sum();
     let covered_unpriced: i64 = totals.provider_totals.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &totals.provider_totals {
+        covered_credit.merge(&item.credit);
+    }
     push_provider_accum(
         &mut totals.provider_totals,
         "",
@@ -234,6 +245,7 @@ pub(super) fn range_totals(
         (totals.tokens - covered_tokens).max(0),
         (totals.cost_usd - covered_cost).max(0.0),
         (totals.unpriced_requests - covered_unpriced).max(0),
+        totals.credit.residual(&covered_credit),
     );
 
     let covered_requests: i64 = totals.account_totals.iter().map(|item| item.requests).sum();
@@ -241,6 +253,10 @@ pub(super) fn range_totals(
     let covered_tokens: i64 = totals.account_totals.iter().map(|item| item.tokens).sum();
     let covered_cost: f64 = totals.account_totals.iter().map(|item| item.cost_usd).sum();
     let covered_unpriced: i64 = totals.account_totals.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &totals.account_totals {
+        covered_credit.merge(&item.credit);
+    }
     push_account_accum(
         &mut totals.account_totals,
         "",
@@ -251,6 +267,26 @@ pub(super) fn range_totals(
         (totals.tokens - covered_tokens).max(0),
         (totals.cost_usd - covered_cost).max(0.0),
         (totals.unpriced_requests - covered_unpriced).max(0),
+        totals.credit.residual(&covered_credit),
+    );
+
+    // 模型维度同样留余量，保证各模型之和能对回 overview。
+    let covered_requests: i64 = totals.model_totals.iter().map(|item| item.requests).sum();
+    let covered_tokens: i64 = totals.model_totals.iter().map(|item| item.tokens).sum();
+    let covered_cost: f64 = totals.model_totals.iter().map(|item| item.cost_usd).sum();
+    let covered_unpriced: i64 = totals.model_totals.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &totals.model_totals {
+        covered_credit.merge(&item.credit);
+    }
+    push_model_accum(
+        &mut totals.model_totals,
+        "",
+        (totals.tokens - covered_tokens).max(0),
+        (totals.requests - covered_requests).max(0),
+        (totals.cost_usd - covered_cost).max(0.0),
+        (totals.unpriced_requests - covered_unpriced).max(0),
+        totals.credit.residual(&covered_credit),
     );
     totals
 }
@@ -264,6 +300,7 @@ pub(super) fn push_model_accum(
     requests: i64,
     cost_usd: f64,
     unpriced_requests: i64,
+    credit: CreditAccum,
 ) {
     match list.iter_mut().find(|item| item.model == model) {
         Some(item) => {
@@ -271,6 +308,7 @@ pub(super) fn push_model_accum(
             item.requests += requests;
             item.cost_usd += cost_usd;
             item.unpriced_requests += unpriced_requests;
+            item.credit.merge(&credit);
         }
         None => list.push(ModelAccum {
             model: model.to_string(),
@@ -278,6 +316,7 @@ pub(super) fn push_model_accum(
             tokens,
             cost_usd,
             unpriced_requests,
+            credit,
         }),
     }
 }
@@ -338,6 +377,7 @@ pub(super) fn model_breakdown_json(list: &[ModelAccum]) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|item| {
+            let (credit, known, missing) = item.credit.coverage(item.requests);
             json!({
                 "model": item.model,
                 "label": if item.model.is_empty() {
@@ -349,6 +389,9 @@ pub(super) fn model_breakdown_json(list: &[ModelAccum]) -> Vec<Value> {
                 "requests": item.requests,
                 "costUsd": item.cost_usd,
                 "unpricedRequests": item.unpriced_requests,
+                "credit": credit,
+                "creditKnownRequests": known,
+                "creditMissingRequests": missing,
             })
         })
         .collect()
@@ -362,6 +405,7 @@ pub(super) fn push_provider_accum(
     tokens: i64,
     cost_usd: f64,
     unpriced_requests: i64,
+    credit: CreditAccum,
 ) {
     match list.iter_mut().find(|item| item.provider == provider) {
         Some(item) => {
@@ -370,6 +414,7 @@ pub(super) fn push_provider_accum(
             item.tokens += tokens;
             item.cost_usd += cost_usd;
             item.unpriced_requests += unpriced_requests;
+            item.credit.merge(&credit);
         }
         None => list.push(ProviderAccum {
             provider: provider.to_string(),
@@ -378,6 +423,7 @@ pub(super) fn push_provider_accum(
             tokens,
             cost_usd,
             unpriced_requests,
+            credit,
         }),
     }
 }
@@ -392,6 +438,7 @@ pub(super) fn push_account_accum(
     tokens: i64,
     cost_usd: f64,
     unpriced_requests: i64,
+    credit: CreditAccum,
 ) {
     match list.iter_mut().find(|item| item.account_id == account_id) {
         Some(item) => {
@@ -400,6 +447,7 @@ pub(super) fn push_account_accum(
             item.tokens += tokens;
             item.cost_usd += cost_usd;
             item.unpriced_requests += unpriced_requests;
+            item.credit.merge(&credit);
             if !account_name.is_empty() {
                 item.account_name = account_name.to_string();
             }
@@ -420,6 +468,7 @@ pub(super) fn push_account_accum(
             tokens,
             cost_usd,
             unpriced_requests,
+            credit,
         }),
     }
 }
@@ -467,6 +516,7 @@ pub(super) fn build_providers(totals: &[ProviderAccum]) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|item| {
+            let (credit, known, missing) = item.credit.coverage(item.requests);
             json!({
                 "id": item.provider,
                 "label": if item.provider.is_empty() {
@@ -482,6 +532,9 @@ pub(super) fn build_providers(totals: &[ProviderAccum]) -> Vec<Value> {
                 "totalTokens": item.tokens,
                 "costUsd": item.cost_usd,
                 "unpricedRequests": item.unpriced_requests,
+                "credit": credit,
+                "creditKnownRequests": known,
+                "creditMissingRequests": missing,
             })
         })
         .collect()
@@ -524,6 +577,7 @@ pub(super) fn build_models(totals: &[ModelAccum]) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|item| {
+            let (credit, known, missing) = item.credit.coverage(item.requests);
             json!({
                 "model": item.model,
                 "label": if item.model.is_empty() {
@@ -535,6 +589,9 @@ pub(super) fn build_models(totals: &[ModelAccum]) -> Vec<Value> {
                 "totalTokens": item.tokens,
                 "costUsd": item.cost_usd,
                 "unpricedRequests": item.unpriced_requests,
+                "credit": credit,
+                "creditKnownRequests": known,
+                "creditMissingRequests": missing,
             })
         })
         .collect()
@@ -593,6 +650,7 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
                 UNKNOWN_ACCOUNT_LABEL.to_string()
             };
             let provider = effective_account_provider(&item.account_id, &item.provider);
+            let (credit, known, missing) = item.credit.coverage(item.requests);
             let mut row = json!({
                 "id": item.account_id,
                 "label": label,
@@ -602,6 +660,9 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
                 "totalTokens": item.tokens,
                 "costUsd": item.cost_usd,
                 "unpricedRequests": item.unpriced_requests,
+                "credit": credit,
+                "creditKnownRequests": known,
+                "creditMissingRequests": missing,
             });
             if !provider.is_empty() {
                 if let Some(obj) = row.as_object_mut() {
@@ -940,7 +1001,12 @@ pub(super) fn daily_trend(daily: &BTreeMap<String, DailyEntry>, start: &str, end
         let key = date_key(cursor);
         let day = daily.get(&key);
         let (tokens, requests) = day.map(|item| (item.tokens, item.requests)).unwrap_or((0, 0));
-        let models = day.map(|item| super::source_report::all_model_rows(&item.model_tokens)).unwrap_or_default();
+        let (credit, credit_known, credit_missing) = day
+            .map(|item| item.credit.coverage(item.requests))
+            .unwrap_or((Value::Null, 0, 0));
+        let models = day.map(day_model_rows).unwrap_or_default();
+        let providers = day.map(day_provider_rows).unwrap_or_default();
+        let accounts = day.map(day_account_rows).unwrap_or_default();
         let (clients, api_keys) = day.map(super::source_report::source_breakdown).unwrap_or_default();
         let mut point = day.map(|item| super::source_report::usage_json(&super::source_report::day_usage(item)))
             .unwrap_or_else(|| super::source_report::usage_json(&super::source::UsageAccum::default()));
@@ -949,7 +1015,12 @@ pub(super) fn daily_trend(daily: &BTreeMap<String, DailyEntry>, start: &str, end
                 "date": key,
                 "tokens": tokens,
                 "requests": requests,
+                "credit": credit,
+                "creditKnownRequests": credit_known,
+                "creditMissingRequests": credit_missing,
                 "models": models,
+                "providers": providers,
+                "accounts": accounts,
                 "clients": clients,
                 "apiKeys": api_keys,
             }).as_object().cloned().unwrap_or_default());
@@ -960,6 +1031,81 @@ pub(super) fn daily_trend(daily: &BTreeMap<String, DailyEntry>, start: &str, end
     out
 }
 
+/// 某一天的模型视图（补「未知模型」余量，保证各模型之和对回当天总量）。
+fn day_model_rows(day: &DailyEntry) -> Vec<Value> {
+    let mut list = day.model_tokens.clone();
+    let covered_requests: i64 = list.iter().map(|item| item.requests).sum();
+    let covered_tokens: i64 = list.iter().map(|item| item.tokens).sum();
+    let covered_cost: f64 = list.iter().map(|item| item.cost_usd).sum();
+    let covered_unpriced: i64 = list.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &list {
+        covered_credit.merge(&item.credit);
+    }
+    push_model_accum(
+        &mut list,
+        "",
+        (day.tokens - covered_tokens).max(0),
+        (day.requests - covered_requests).max(0),
+        (day.cost_usd - covered_cost).max(0.0),
+        (day.unpriced_requests - covered_unpriced).max(0),
+        day.credit.residual(&covered_credit),
+    );
+    super::source_report::all_model_rows(&list)
+}
+
+/// 某一天的 provider 视图：维度累计 + 「未被任何组覆盖的余量」。
+fn day_provider_rows(day: &DailyEntry) -> Vec<Value> {
+    let mut list = day.provider_stats.clone();
+    let covered_requests: i64 = list.iter().map(|item| item.requests).sum();
+    let covered_successful: i64 = list.iter().map(|item| item.successful).sum();
+    let covered_tokens: i64 = list.iter().map(|item| item.tokens).sum();
+    let covered_cost: f64 = list.iter().map(|item| item.cost_usd).sum();
+    let covered_unpriced: i64 = list.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &list {
+        covered_credit.merge(&item.credit);
+    }
+    push_provider_accum(
+        &mut list,
+        "",
+        (day.requests - covered_requests).max(0),
+        (day.successful - covered_successful).max(0),
+        (day.tokens - covered_tokens).max(0),
+        (day.cost_usd - covered_cost).max(0.0),
+        (day.unpriced_requests - covered_unpriced).max(0),
+        day.credit.residual(&covered_credit),
+    );
+    build_providers(&list)
+}
+
+/// 某一天的账号视图（理由同 [`day_provider_rows`]）。
+fn day_account_rows(day: &DailyEntry) -> Vec<Value> {
+    let mut list = day.account_stats.clone();
+    let covered_requests: i64 = list.iter().map(|item| item.requests).sum();
+    let covered_successful: i64 = list.iter().map(|item| item.successful).sum();
+    let covered_tokens: i64 = list.iter().map(|item| item.tokens).sum();
+    let covered_cost: f64 = list.iter().map(|item| item.cost_usd).sum();
+    let covered_unpriced: i64 = list.iter().map(|item| item.unpriced_requests).sum();
+    let mut covered_credit = CreditAccum::default();
+    for item in &list {
+        covered_credit.merge(&item.credit);
+    }
+    push_account_accum(
+        &mut list,
+        "",
+        "",
+        "",
+        (day.requests - covered_requests).max(0),
+        (day.successful - covered_successful).max(0),
+        (day.tokens - covered_tokens).max(0),
+        (day.cost_usd - covered_cost).max(0.0),
+        (day.unpriced_requests - covered_unpriced).max(0),
+        day.credit.residual(&covered_credit),
+    );
+    build_accounts(&list)
+}
+
 /// 热力图：**固定 365 天**（含今天），与 range 解耦，无数据的日期补零。
 /// 升序返回，前端按「一年 = 若干列周」排布；含 `costUsd` 以支持多指标切换。
 pub(super) fn heatmap(daily: &BTreeMap<String, DailyEntry>, today: NaiveDate) -> Vec<Value> {
@@ -968,11 +1114,22 @@ pub(super) fn heatmap(daily: &BTreeMap<String, DailyEntry>, today: NaiveDate) ->
     let mut cursor = start;
     while cursor <= today {
         let key = date_key(cursor);
-        let (requests, tokens, cost_usd) = daily
+        let (requests, tokens, cost_usd, credit, credit_known, credit_missing) = daily
             .get(&key)
-            .map(|day| (day.requests, day.tokens, day.cost_usd))
-            .unwrap_or((0, 0, 0.0));
-        out.push(json!({ "date": key, "requests": requests, "tokens": tokens, "costUsd": cost_usd }));
+            .map(|day| {
+                let (credit, known, missing) = day.credit.coverage(day.requests);
+                (day.requests, day.tokens, day.cost_usd, credit, known, missing)
+            })
+            .unwrap_or((0, 0, 0.0, Value::Null, 0, 0));
+        out.push(json!({
+            "date": key,
+            "requests": requests,
+            "tokens": tokens,
+            "costUsd": cost_usd,
+            "credit": credit,
+            "creditKnownRequests": credit_known,
+            "creditMissingRequests": credit_missing,
+        }));
         cursor += ChronoDuration::days(1);
     }
     out

@@ -5,6 +5,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use serde_json::{json, Value};
 
 use super::clock::{hour_floor, hour_key, ms_to_local};
+use super::record::CreditAccum;
 use super::report::{model_stat_key, safe_rate, UNKNOWN_MODEL_LABEL};
 use super::source::UsageAccum;
 use super::source_report::usage_json;
@@ -26,6 +27,23 @@ pub(super) struct SummaryRow {
     pub decode_status: String,
     pub duration_ms: i64,
     pub first_response_ms: Option<i64>,
+    /// 终态状态码与错误摘要：积分读数只认「2xx 且无 error」。
+    pub status: i64,
+    pub error: Option<String>,
+    /// 上游上报的积分读数（可空；失败在写入侧已归一成 None）。
+    pub credit: Option<f64>,
+}
+
+impl SummaryRow {
+    /// 窄行的积分读数：成功终态且值合法才算 known。
+    fn credit_reading(&self) -> Option<f64> {
+        if !(200..300).contains(&self.status)
+            || self.error.as_deref().is_some_and(|text| !text.is_empty())
+        {
+            return None;
+        }
+        self.credit.filter(|value| value.is_finite() && *value >= 0.0)
+    }
 }
 
 const MIN_DECODE_TOKENS: i64 = 20;
@@ -142,7 +160,8 @@ pub(super) fn select_summary_rows(
     let sql = format!(
         "SELECT ts, model, upstream_model, total_tokens, cache_read_tokens, prompt_tokens, \
          completion_tokens, (status >= 200 AND status < 300 AND error IS NULL), \
-         origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms \
+         origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms, \
+         status, error, credit \
          FROM requests WHERE ts >= ?1 AND ts <= ?2 AND is_test = 0 AND status <> 0 AND stats_cleared = 0{origin_clause}"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -163,6 +182,9 @@ pub(super) fn select_summary_rows(
             decode_status: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
             duration_ms: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
             first_response_ms: row.get(14)?,
+            status: row.get(15)?,
+            error: row.get(16)?,
+            credit: row.get(17)?,
         })
     };
     let rows = match origin_filter {
@@ -187,6 +209,9 @@ pub(super) fn cache_trend_24h(entries: &[SummaryRow], now: i64) -> Vec<Value> {
     let mut buckets: HashMap<String, HourBucket> = HashMap::new();
     for item in entries {
         if item.ts < start_ms || item.ts > now { continue; }
+        // 进行中的行没有终态读数，不计入趋势与积分分母。
+        if item.status == 0 { continue; }
+        let credit = item.credit_reading();
         let usage = UsageAccum {
             requests: 1,
             successful: i64::from(item.successful),
@@ -198,6 +223,7 @@ pub(super) fn cache_trend_24h(entries: &[SummaryRow], now: i64) -> Vec<Value> {
             last_used_at: Some(item.ts),
             cost_usd: 0.0,
             unpriced_requests: 0,
+            credit: CreditAccum::from_option(credit),
         };
         let slot = buckets.entry(hour_key(ms_to_local(item.ts))).or_default();
         slot.usage.merge(&usage);
@@ -230,10 +256,15 @@ pub(super) fn cache_trend_24h(entries: &[SummaryRow], now: i64) -> Vec<Value> {
             None
         };
         let mut row = usage_json(&slot.usage);
+        let (credit, credit_known, credit_missing) = slot.usage.credit.coverage(slot.usage.requests);
         row["hour"] = json!(key);
         row["hitTokens"] = json!(slot.usage.cache_read_tokens);
         row["inputTokens"] = json!(slot.usage.prompt_tokens);
         row["rate"] = json!(safe_rate(slot.usage.cache_read_tokens, slot.usage.prompt_tokens));
+        row["requests"] = json!(slot.usage.requests);
+        row["credit"] = credit;
+        row["creditKnownRequests"] = json!(credit_known);
+        row["creditMissingRequests"] = json!(credit_missing);
         row["tokensPerSec"] = json!(tokens_per_sec);
         row["speedDecodeTokens"] = json!(slot.speed_decode_tokens);
         row["speedDecodeMs"] = json!(slot.speed_decode_ms);
@@ -264,6 +295,9 @@ mod tests {
             decode_status: String::new(),
             duration_ms: 0,
             first_response_ms: None,
+            status: 200,
+            error: None,
+            credit: None,
         }
     }
 

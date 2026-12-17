@@ -92,6 +92,8 @@
   --color-sensitive: var(--ui-sensitive);
   --color-sensitive-soft: var(--ui-sensitive-soft);
   --color-sensitive-bd: var(--ui-sensitive-bd);
+  /* 积分消耗读数：概览与请求日志共用。 */
+  --color-credit: var(--ui-credit);
   /* 次级文字中间档（--text-2）：muted-foreground 是第三档（--text-3） */
   --color-subtle: var(--ui-text-2);
   --color-nav-hover: var(--ui-nav-hover);
@@ -227,6 +229,7 @@
   --ui-sensitive: oklch(0.45 0.18 305);
   --ui-sensitive-soft: oklch(0.55 0.18 305 / 14%);
   --ui-sensitive-bd: oklch(0.55 0.18 305 / 32%);
+  --ui-credit: oklch(0.45 0.18 305);
   --ui-control-bg: oklch(0.95815 0 0);
   --ui-control-hover: oklch(0.93214 0.00536 286.3);
   --ui-control-border: oklch(0.145 0 0 / 14%);
@@ -332,6 +335,7 @@
   --ui-sensitive: oklch(0.82 0.12 305);
   --ui-sensitive-soft: oklch(0.7 0.16 305 / 16%);
   --ui-sensitive-bd: oklch(0.7 0.16 305 / 34%);
+  --ui-credit: oklch(0.82 0.12 305);
   --ui-control-bg: oklch(0.36572 0.0085 285.97);
   --ui-control-hover: oklch(0.40758 0.00993 285.95);
   --ui-control-border: oklch(1 0 0 / 15%);
@@ -440,6 +444,7 @@
     --ui-sensitive: oklch(0.82 0.12 305);
     --ui-sensitive-soft: oklch(0.7 0.16 305 / 16%);
     --ui-sensitive-bd: oklch(0.7 0.16 305 / 34%);
+    --ui-credit: oklch(0.82 0.12 305);
     --ui-control-bg: oklch(0.36572 0.0085 285.97);
     --ui-control-hover: oklch(0.40758 0.00993 285.95);
     --ui-control-border: oklch(1 0 0 / 15%);

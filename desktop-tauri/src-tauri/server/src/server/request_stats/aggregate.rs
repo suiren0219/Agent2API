@@ -20,7 +20,7 @@ use chrono::{Duration as ChronoDuration, NaiveDate};
 use serde_json::{json, Value};
 
 use super::clock::{date_key, day_of, local_midnight_ms};
-use super::record::{DailyEntry, RequestEntry};
+use super::record::{CreditAccum, DailyEntry, RequestEntry};
 use super::report::{
     build_accounts, build_models, build_providers, build_top_model, cache_rates, cache_trend_24h,
     daily_trend, heatmap, heatmap_months, heatmap_weeks, model_stat_key, normalize_range,
@@ -154,7 +154,15 @@ pub(super) fn write_day_reprice(
         sql::update_request_cost(&tx, *row_id, *new_cost)?;
     }
     if let Some(day_entry) = rebuilt {
-        daily::upsert_daily(&tx, day_entry)?;
+        let mut day_entry = day_entry.clone();
+        // 积分是持久历史：重算只看到剩余明细，不能覆盖掉更完整的已有读数。
+        if let Some(existing) = daily::select_daily_row(&tx, &day_entry.date)? {
+            if existing.credit.known > day_entry.credit.known {
+                day_entry.credit = existing.credit;
+                day_entry.credit_stats_version = existing.credit_stats_version;
+            }
+        }
+        daily::upsert_daily(&tx, &day_entry)?;
     }
     tx.commit()
 }
@@ -258,9 +266,21 @@ pub(super) fn rebuild_day(conn: &rusqlite::Connection, day: NaiveDate) -> rusqli
         daily::delete_daily(conn, &key)?;
         return Ok(());
     }
+    let existing = daily::select_daily_row(conn, &key)?;
     let mut rebuilt = DailyEntry::new(key);
     for item in &entries {
         fold_into_daily(&mut rebuilt, item);
+    }
+    // 积分守恒：明细覆盖不足时保留原 credit 与回填版本；覆盖足够时取 known 更全的一份。
+    if let Some(existing) = existing {
+        let terminal = entries.iter().filter(|item| item.status != 0).count() as i64;
+        if terminal < existing.requests {
+            rebuilt.credit = existing.credit;
+            rebuilt.credit_stats_version = existing.credit_stats_version;
+        } else if existing.credit.known > rebuilt.credit.known {
+            rebuilt.credit = existing.credit;
+            rebuilt.credit_stats_version = existing.credit_stats_version;
+        }
     }
     daily::upsert_daily(conn, &rebuilt)
 }
@@ -325,6 +345,10 @@ pub(super) fn summarize(
     overview["tokens"] = json!(totals.tokens);
     overview["costUsd"] = json!(totals.cost_usd);
     overview["unpricedRequests"] = json!(totals.unpriced_requests);
+    let (credit, credit_known, credit_missing) = totals.credit.coverage(totals.requests);
+    overview["credit"] = credit;
+    overview["creditKnownRequests"] = json!(credit_known);
+    overview["creditMissingRequests"] = json!(credit_missing);
     overview["activeDays"] = json!(totals.active_days);
     overview["streak"] = json!(consecutive);
     overview["topModel"] = top_model;
@@ -382,8 +406,11 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
     day.cache_input_tokens += item.prompt_tokens;
     let item_cost = item.cost_usd.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
     let item_unpriced = i64::from(item.has_billable_tokens() && item.cost_usd.is_none());
+    let credit = item.credit_reading();
+    let credit_accum = CreditAccum::from_option(credit);
     day.cost_usd += item_cost;
     day.unpriced_requests += item_unpriced;
+    day.credit.add_request(credit);
     // 模型维度用「上游真名」当统计键（见 `model_stat_key`）：映射只是代名，
     // 实际请求的仍是上游那一个模型，报表要按它归组
     push_model_accum(
@@ -393,6 +420,7 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         1,
         item_cost,
         item_unpriced,
+        credit_accum,
     );
     // 空 provider 也建组（见 push_provider_accum 的注释）
     push_provider_accum(
@@ -403,6 +431,7 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         item.total_tokens,
         item_cost,
         item_unpriced,
+        credit_accum,
     );
     push_account_accum(
         &mut day.account_stats,
@@ -414,6 +443,7 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         item.total_tokens,
         item_cost,
         item_unpriced,
+        credit_accum,
     );
     // 模型维度有界：条目数或序列化字节数超限时，用量最小的条目并入「其他」桶。
     // 记账、整行重算与各路回填都从这一个入口累加，放在这里，运行期的累加写路径

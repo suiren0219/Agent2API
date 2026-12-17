@@ -186,6 +186,28 @@ function fmtExactInt(value: unknown): string {
   return (Number(value) || 0).toLocaleString('zh-CN')
 }
 
+/**
+ * 单次积分读数：与请求列表 `request-cells.tsx` 的 billing 列同口径。
+ * 进行中留空（积分要等上游最后一个 chunk 的 usage 才到）；失败请求不记录用量
+ * （后端已把 credit 清成 None），给「—」并说明；null / 缺键 = 上游没上报，
+ * 同样给「—」但不写 0 —— 0 只代表真实零消耗。
+ */
+function creditCell(row: RequestRow): React.ReactNode {
+  if (isRunning(row)) return null
+  if (!isOk(row)) {
+    return <span className='text-muted-foreground' title={t('失败请求不记录用量')}>—</span>
+  }
+  const value = row.credit
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+    return <span className='text-muted-foreground' title={t('上游没有返回积分消耗')}>—</span>
+  }
+  return (
+    <span className='text-credit' title={t('本次请求消耗 {credit} 积分', { credit: numberText(value) })}>
+      {numberText(value)}
+    </span>
+  )
+}
+
 function fmtElapsed(ts: RequestRow['ts']): string {
   const elapsed = Math.max(0, Date.now() - (Number(ts) || 0))
   return t('{n}秒', { n: Math.max(1, Math.floor(elapsed / 1000)) })
@@ -541,6 +563,7 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
 
   const hasCost = row.costUsd !== null && row.costUsd !== undefined && Number.isFinite(Number(row.costUsd))
   const hasCredit = row.credit !== null && row.credit !== undefined && Number.isFinite(Number(row.credit))
+  const creditNode = creditCell(row)
   const formattedCost = hasCost ? formatCost(Number(row.costUsd), pricing.currency, pricing.exchangeRate) : ''
   const costMain = hasCost
     ? formattedCost
@@ -837,6 +860,10 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
           <div className='req-detail-kv-item'>
             <span className='req-detail-kv-k'>{t('思考等级')}</span>
             <span className='req-detail-kv-v is-mono'>{upstreamLevel || clientLevel || '—'}</span>
+          </div>
+          <div className='req-detail-kv-item'>
+            <span className='req-detail-kv-k'>{t('积分')}</span>
+            <span className='req-detail-kv-v is-mono'>{creditNode ?? '—'}</span>
           </div>
         </div>
       </div>

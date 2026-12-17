@@ -19,14 +19,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{params, Connection};
 
-use super::record::{AccountAccum, DailyEntry, ModelAccum, ProviderAccum};
+use super::record::{AccountAccum, CreditAccum, DailyEntry, ModelAccum, ProviderAccum};
 use super::source::{ApiKeyAccum, ClientAccum, ClientIpAccum};
 
 /// `request_daily` 的列顺序（所有 SELECT 都按这个顺序取，`decode_daily`
-/// 依赖它；不写 `SELECT *` 的理由同 `sql::REQUEST_COLUMNS`）
+/// 依赖它；不写 `SELECT *` 的理由同 `sql::REQUEST_COLUMNS`）。
+/// 末尾三列是 schema v53 的积分总量 / 已知读数请求数 / 回填版本。
 const DAILY_COLUMNS: &str = "date, requests, successful, tokens, cache_hit_tokens, \
      cache_input_tokens, model_tokens, provider_stats, account_stats, client_stats, api_key_stats, \
-     source_stats_version, cost_usd, unpriced_requests, client_ip_stats";
+     source_stats_version, cost_usd, unpriced_requests, client_ip_stats, \
+     credit_sum, credit_known_requests, credit_stats_version";
 
 /// JSON 数组列 → `Vec<T>`。解析失败或内容不是数组时退化成空表。
 ///
@@ -64,6 +66,11 @@ fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
         source_stats_version: row.get(11)?,
         cost_usd: row.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
         unpriced_requests: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+        credit: CreditAccum {
+            sum: row.get::<_, Option<f64>>(15)?.unwrap_or(0.0),
+            known: row.get::<_, Option<i64>>(16)?.unwrap_or(0),
+        },
+        credit_stats_version: row.get::<_, Option<i64>>(17)?.unwrap_or(0),
     })
 }
 
@@ -74,7 +81,7 @@ pub(super) fn select_daily_sources(
     conn: &Connection,
     range: Option<(&str, &str)>,
 ) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
-    const SOURCE_COLUMNS: &str = "date, requests, successful, tokens, client_stats, api_key_stats, cost_usd, unpriced_requests";
+    const SOURCE_COLUMNS: &str = "date, requests, successful, tokens, client_stats, api_key_stats, cost_usd, unpriced_requests, credit_sum, credit_known_requests";
     let mut out = BTreeMap::new();
     let decode = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DailyEntry> {
         let mut day = DailyEntry::new(row.get(0)?);
@@ -85,6 +92,10 @@ pub(super) fn select_daily_sources(
         day.api_key_stats = decode_accum::<ApiKeyAccum>(&row.get::<_, String>(5)?);
         day.cost_usd = row.get::<_, Option<f64>>(6)?.unwrap_or(0.0);
         day.unpriced_requests = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
+        day.credit = CreditAccum {
+            sum: row.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+            known: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+        };
         Ok(day)
     };
     if let Some((start, end)) = range {
@@ -232,8 +243,9 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
     conn.execute(
         "INSERT INTO request_daily (date, requests, successful, tokens, cache_hit_tokens, \
          cache_input_tokens, model_tokens, provider_stats, account_stats, client_stats, api_key_stats, \
-         source_stats_version, cost_usd, unpriced_requests, client_ip_stats) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+         source_stats_version, cost_usd, unpriced_requests, client_ip_stats, \
+         credit_sum, credit_known_requests, credit_stats_version) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
          ON CONFLICT(date) DO UPDATE SET requests = excluded.requests, \
          successful = excluded.successful, tokens = excluded.tokens, \
          cache_hit_tokens = excluded.cache_hit_tokens, \
@@ -242,7 +254,9 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
          account_stats = excluded.account_stats, client_stats = excluded.client_stats, \
          api_key_stats = excluded.api_key_stats, source_stats_version = excluded.source_stats_version, \
          cost_usd = excluded.cost_usd, unpriced_requests = excluded.unpriced_requests, \
-         client_ip_stats = excluded.client_ip_stats",
+         client_ip_stats = excluded.client_ip_stats, \
+         credit_sum = excluded.credit_sum, credit_known_requests = excluded.credit_known_requests, \
+         credit_stats_version = excluded.credit_stats_version",
         params![
             day.date,
             day.requests,
@@ -259,9 +273,35 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
             day.cost_usd,
             day.unpriced_requests,
             encode_accum(&day.client_ip_stats),
+            day.credit.sum,
+            day.credit.known,
+            day.credit_stats_version,
         ],
     )?;
     Ok(())
+}
+
+/// 只写积分相关的列（回填专用）。
+///
+/// 回填的契约是「**不改变**原 requests / tokens / 成功数」，整行 UPSERT 会把这些
+/// 列一起写回去；这条只碰积分列与五个维度 JSON 列的 UPDATE 把约束写进语句本身。
+pub(super) fn update_credit_columns(conn: &Connection, day: &DailyEntry) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE request_daily SET model_tokens = ?2, provider_stats = ?3, account_stats = ?4, \
+         client_stats = ?5, api_key_stats = ?6, credit_sum = ?7, credit_known_requests = ?8, \
+         credit_stats_version = ?9 WHERE date = ?1",
+        params![
+            day.date,
+            encode_accum(&day.model_tokens),
+            encode_accum(&day.provider_stats),
+            encode_accum(&day.account_stats),
+            encode_accum(&day.client_stats),
+            encode_accum(&day.api_key_stats),
+            day.credit.sum,
+            day.credit.known,
+            day.credit_stats_version,
+        ],
+    )
 }
 
 /// 删掉某一天的聚合行（重算后发现那天一条明细都不剩）

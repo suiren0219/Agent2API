@@ -846,6 +846,8 @@
 .req-billing-line.is-strong { color: var(--text); font-weight: 500; }
 .req-billing-line.sub { color: var(--text-3); font-size: 10.5px; }
 .req-billing-line.is-dim { color: var(--text-3); }
+.req-detail-kpi-value.text-credit,
+.req-detail-kv-v.text-credit { color: var(--ui-credit); }
 
 /* ─── ⑩ 错误列 & ⑪ 详情列（默认隐藏，用户可在列设置开启）─── */
 .req-row .req-error-cell {

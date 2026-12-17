@@ -62,6 +62,7 @@
 
 mod backfill;
 mod clock;
+mod credit_backfill;
 // 旧文件导入的入口（只给 `db::migrate` 的迁移项调用，运行期不参与）。
 // `pub(crate)` 而不是私有：迁移项在 `db::migrate` 里，与 `request_stats`
 // 不是父子模块，私有模块它够不到。
@@ -316,6 +317,9 @@ pub struct RequestStats {
     origin_daily_cache: origin_daily_cache::OriginDailyCache,
     /// 本进程内已写入 `requests` 表的在途请求 ID（仅用于在关闭明细记录的瞬间，让已开始的在途行仍能正常收尾）。
     logged_running: Mutex<std::collections::HashSet<String>>,
+    /// 积分初始化闸门：首个写 / 读发生前，必须完成「来源维度回填 + 积分回填」。
+    /// `true` = 已完成；库不可用时保持 false（下次调用再试）。
+    credit_ready: Mutex<bool>,
 }
 
 impl RequestStats {
@@ -360,6 +364,7 @@ impl RequestStats {
             filters_cache: filters_cache::FilterOptionsCache::new(),
             origin_daily_cache: origin_daily_cache::OriginDailyCache::default(),
             logged_running: Mutex::new(std::collections::HashSet::new()),
+            credit_ready: Mutex::new(false),
         }
     }
 
@@ -371,6 +376,63 @@ impl RequestStats {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// 首次写 / 读前的积分初始化：来源维度回填 → 积分回填，同一事务。
+    ///
+    /// 失败（库不可用 / SQL 错误）时保持未完成：下一次调用重试。成功后只跑
+    /// 一次；回填自身的版本闸门保证重复调用也是空操作。
+    fn ensure_credit_ready(&self) {
+        if self.db.is_none() {
+            return;
+        }
+        // 先在短临界区里判一次（已完成就完全不碰数据库锁）
+        {
+            let ready = match self.credit_ready.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if ready {
+                return;
+            }
+        }
+        let guard = self.guard();
+        // 拿到调用序列锁后再判一次：并发进来的两个线程只有一个会真的回填。
+        {
+            let ready = match self.credit_ready.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if ready {
+                return;
+            }
+        }
+        let outcome = self.with_conn_mut(&guard, |conn| {
+            let tx = conn.transaction()?;
+            source_backfill::backfill_sources(&tx)?;
+            credit_backfill::backfill_credit(&tx)?;
+            tx.commit()
+        });
+        if outcome.is_some() {
+            let mut ready = match self.credit_ready.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *ready = true;
+        }
+    }
+
+    /// 显式补一次积分字段（升级导入旧聚合行之后调用）。
+    ///
+    /// 与 [`RequestStats::ensure_credit_ready`] 的区别：本方法**只做积分回填**、
+    /// 不做来源维度。版本闸门让它幂等；不置 `credit_ready`。
+    pub fn backfill_credit_dimensions(&self) {
+        let guard = self.guard();
+        let _ = self.with_conn_mut(&guard, |conn| {
+            let tx = conn.transaction()?;
+            credit_backfill::backfill_credit(&tx)?;
+            tx.commit()
+        });
     }
 
     /// 这一次记账要不要顺带做保留期 / 容量裁剪。
@@ -599,6 +661,7 @@ impl RequestStats {
         client: Option<&str>,
         origin: Option<&str>,
     ) -> Value {
+        self.ensure_credit_ready();
         let now = clock::now_ms();
         let origin_filter = aggregate::normalize_origin_filter(origin);
         let windows: Vec<i64> = CACHE_WINDOWS.iter().map(|(_, ms)| *ms).collect();
@@ -748,6 +811,7 @@ impl RequestStats {
         client: Option<&str>,
         origin: Option<&str>,
     ) -> Value {
+        self.ensure_credit_ready();
         let origin_filter = aggregate::normalize_origin_filter(origin);
         let today_date = today();
         let range_norm = report::normalize_range(range);
@@ -1190,6 +1254,7 @@ impl RequestStats {
     /// 它没有返回值可以报告失败（调用方 `stats_api` 调完就返回响应），
     /// 而失败已经由 `with_conn_mut` 打了一行控制台。
     pub fn prune(&self) {
+        self.ensure_credit_ready();
         let bounds = self.retention_bounds();
         let guard = self.guard();
         let ok = self.with_conn_mut(&guard, |conn| {

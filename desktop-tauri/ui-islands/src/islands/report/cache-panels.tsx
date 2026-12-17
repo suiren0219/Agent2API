@@ -1,6 +1,9 @@
 import * as React from 'react'
 import { Card, CardContent, CardHeader, CardTitle, Meter, MetricCard, MetricGrid, MetricLabel, MetricValue } from '@ui'
-import { cacheRateCells, formatInt, formatPercent, formatSpeedRate, formatTokens, type StatsHour, type StatsSummary } from '../report-charts'
+import {
+  cacheRateCells, formatInt, formatPercent, formatSpeedRate, formatTokens, metricShortLabel,
+  type MetricKind, type StatsHour, type StatsSummary,
+} from '../report-charts'
 import { CacheTrendChart, type CacheTrendVisibility } from './report-recharts'
 import { amount, sumUsage } from './usage-data'
 import { t } from '../../i18n'
@@ -36,7 +39,9 @@ export const CacheWindows = React.memo(function CacheWindows({ summary, loading 
   </Card>
 })
 
-export const CacheTrendPanel = React.memo(function CacheTrendPanel({ summary, loading, colors }: { summary: StatsSummary | null; loading: React.ReactNode; colors: Map<string, string> }) {
+export const CacheTrendPanel = React.memo(function CacheTrendPanel({ summary, loading, colors, metric = 'tokens' }: {
+  summary: StatsSummary | null; loading: React.ReactNode; colors: Map<string, string>; metric?: MetricKind
+}) {
   const [visible, setVisible] = React.useState<CacheTrendVisibility>({ rate: true, tokens: true, speed: true })
   const toggleLine = React.useCallback((key: keyof CacheTrendVisibility) => {
     setVisible(current => {
@@ -62,13 +67,16 @@ export const CacheTrendPanel = React.memo(function CacheTrendPanel({ summary, lo
     { label: t('24 小时请求数'), value: hasRequests ? formatInt(totals.requests) : '—' },
     { label: t('24 小时平均速度'), value: formatSpeedRate(avgSpeed) },
   ]
+  const usageLegend = metric === 'credit' ? t('已知积分') : metric === 'requests' ? t('总请求数') : t('总 Token')
   return <Card render={<section />} className='report-card report-cache-card'>
     <CardHeader className='report-card-header'><CardTitle>{t('近 24 小时缓存命中率趋势')}</CardTitle>
       <span className='tip-q' data-tip={TIP_CACHE_TREND} /><span className='report-card-meta ml-auto'>{t('按本地整点统计')}</span>
     </CardHeader>
     <CardContent className='report-card-content'>
       {summary ? <div className='report-cache-inline-stats'>{cells.map(cell => <div key={cell.label}><span>{cell.label}</span><strong>{cell.value}</strong></div>)}</div> : null}
-      <div className='chart-wrap' id='report-cache-trend'>{summary ? <CacheTrendChart series={hours} colors={colors} visible={visible} /> : loading}</div>
+      <div className='chart-wrap' id='report-cache-trend'>
+        {summary ? <CacheTrendChart series={hours} colors={colors} visible={visible} metric={metric} /> : loading}
+      </div>
       <div className='report-chart-footer'>
         <div className='report-cache-legend'>
           <button type='button' className='report-cache-legend-btn' aria-pressed={visible.rate}
@@ -77,14 +85,17 @@ export const CacheTrendPanel = React.memo(function CacheTrendPanel({ summary, lo
           </button>
           <button type='button' className='report-cache-legend-btn' aria-pressed={visible.tokens}
             title={t('点击切换显示或隐藏')} onClick={() => toggleLine('tokens')}>
-            <i className='report-token-swatch' />{t('总 Token')} · {t('右轴')}
+            <i className={metric === 'credit' ? 'report-credit-swatch' : 'report-token-swatch'} />
+            {usageLegend} · {t('右轴')}
           </button>
           <button type='button' className='report-cache-legend-btn' aria-pressed={visible.speed}
             title={t('点击切换显示或隐藏')} onClick={() => toggleLine('speed')}>
             <i className='report-speed-swatch' />{t('输出速度')} · {t('右轴')}
           </button>
         </div>
-        <span>{t('悬停查看完整读数与分项')}</span>
+        <span>{metric === 'credit'
+          ? t('右轴为积分，缺少读数的整点留空；命中率仍按缓存读取 / 输入 Token 计算')
+          : t('悬停查看完整读数与分项')}</span>
       </div>
     </CardContent>
   </Card>

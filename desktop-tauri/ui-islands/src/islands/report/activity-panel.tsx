@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { Card, CardHeader, CardTitle, Empty, SegmentedControl, type SegmentedControlOption } from '@ui'
-import { formatInt, formatTokens, type StatsSummary } from '../report-charts'
+import { formatCredit, formatInt, formatTokens, metricShortLabel, type MetricKind, type StatsSummary } from '../report-charts'
 import { formatCost, usePricingDisplay } from '../model-pricing'
 import { t } from '../../i18n'
 import {
@@ -8,6 +8,7 @@ import {
   buildPowertoolsGrid,
   buildWeeklyMatrix,
   formatMonthCellText,
+  globalToHeatmapMetric,
   readHeatmapGranularity,
   readHeatmapMetric,
   saveHeatmapGranularity,
@@ -20,6 +21,7 @@ import {
 const METRIC_OPTIONS: readonly SegmentedControlOption<HeatmapMetric>[] = [
   { value: 'tokens', label: 'Token' },
   { value: 'requests', label: t('请求') },
+  { value: 'credit', label: t('积分') },
   { value: 'cost', label: t('费用') },
 ]
 
@@ -38,11 +40,18 @@ type HoveredTip = {
   y: number
 }
 
-export const ActivityPanel = React.memo(function ActivityPanel({ summary, loading }: { summary: StatsSummary | null; loading: React.ReactNode }) {
+export const ActivityPanel = React.memo(function ActivityPanel({ summary, loading, metric: globalMetric = 'tokens' }: {
+  summary: StatsSummary | null; loading: React.ReactNode; metric?: MetricKind
+}) {
   const pricing = usePricingDisplay()
   const [metric, setMetric] = React.useState<HeatmapMetric>(() => readHeatmapMetric())
   const [granularity, setGranularity] = React.useState<HeatmapGranularity>(() => readHeatmapGranularity())
   const [hovered, setHovered] = React.useState<HoveredTip | null>(null)
+
+  // 全局口径切换时，热力图着色指标跟随（tokens / requests / credit）；费用档仅由本面板手动选择。
+  React.useEffect(() => {
+    setMetric(globalToHeatmapMetric(globalMetric))
+  }, [globalMetric])
 
   const changeMetric = React.useCallback((next: HeatmapMetric) => {
     setMetric(next)
@@ -108,6 +117,7 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
           {summary ? (
             <span className='report-hm-summary'>
               <span>{t('连续活跃')} <strong>{formatInt(streak)}</strong> {t('天')}</span>
+              {metric === 'credit' ? <span>{t('近 365 天，按天积分用量着色（档位按本窗口峰值自动定；缺少读数的格子为灰色）')}</span> : null}
             </span>
           ) : null}
         </div>
@@ -144,6 +154,7 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
                             type='button'
                             className='report-hm-week-cell'
                             data-level={cell.level}
+                            data-unknown={cell.unknown ? 'true' : undefined}
                             data-future={cell.future ? 'true' : undefined}
                             aria-label={cell.label}
                             {...(cell.future ? {} : bindHover(cell))}
@@ -180,6 +191,7 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
                           type='button'
                           className='report-hm-month-cell'
                           data-level={cell.level}
+                          data-unknown={cell.unknown ? 'true' : undefined}
                           data-future={cell.future ? 'true' : undefined}
                           aria-label={cell.label}
                           {...(cell.future ? {} : bindHover(cell))}
@@ -208,6 +220,7 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
                         type='button'
                         className='report-hm-pt-cell'
                         data-level={cell.level}
+                        data-unknown={cell.unknown ? 'true' : undefined}
                         aria-label={cell.label}
                         {...bindHover(cell)}
                       />
@@ -221,6 +234,18 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
             ) : <Empty>{t('暂无热力图数据')}</Empty>}
           </div>
         )}
+
+        <div className='report-hm-legend'>
+          <span className='heat-scale-label'>{metric === 'cost' ? t('费用') : metricShortLabel(metric === 'credit' ? 'credit' : metric === 'requests' ? 'requests' : 'tokens')}</span>
+          <span className='heat-legend'>
+            {[0, 1, 2, 3, 4].map(level => <span className='heat-legend-item' key={level}><span className={`l${level}`} />{level === 0 ? '0' : level === 4 ? t('最高') : String(level)}</span>)}
+            {metric === 'credit' ? <span className='heat-legend-item'><span className='hm-unknown-swatch' />{t('缺少读数')}</span> : null}
+          </span>
+          <div className='spacer' />
+          <span>{metric === 'credit'
+            ? t('方格为本地自然日，无请求为空槽，灰格表示缺少积分读数')
+            : t('方格为本地自然日，无请求显示为空槽')}</span>
+        </div>
 
         {hovered ? (
           <div
@@ -238,6 +263,11 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
                 </span>
                 <span data-active={metric === 'requests' ? 'true' : undefined}>
                   {t('请求：{n} 次', { n: formatInt(hovered.cell.requests) })}
+                </span>
+                <span data-active={metric === 'credit' ? 'true' : undefined}>
+                  {hovered.cell.credit == null
+                    ? t('积分读数未知')
+                    : t('积分：{credit}', { credit: formatCredit(hovered.cell.credit) })}
                 </span>
                 <span data-active={metric === 'cost' ? 'true' : undefined}>
                   {t('费用：{cost}', { cost: formatCost(hovered.cell.costUsd, pricing.currency, pricing.exchangeRate) })}

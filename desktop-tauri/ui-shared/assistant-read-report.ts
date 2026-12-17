@@ -14,7 +14,8 @@ function routeEntry(value: Record<string, unknown>, t: Translate) {
 function dimension(value: Record<string, unknown>) {
   return fields(value, ['id', 'model', 'label', 'requests', 'success', 'failures', 'totalTokens', 'tokens', 'percentage',
     'successRate', 'promptTokens', 'completionTokens', 'cacheReadTokens', 'cacheRate', 'lastUsedAt',
-    'tokenDetailsComplete', 'source', 'filterValue', 'state'])
+    'tokenDetailsComplete', 'source', 'filterValue', 'state',
+    'credit', 'creditKnownRequests', 'creditMissingRequests'])
 }
 
 function dateArg(args: Record<string, unknown>, key: string, t: Translate): string {
@@ -92,7 +93,8 @@ export function reportReadTools(api: AssistantReadApi, t: Translate): AssistantR
         asOf: Date.now(), excludesAssistantAndTests: true, calendar: 'gateway-local',
         ...fields(data, ['range', 'startDate', 'endDate']),
         overview: {
-          ...fields(overview, ['requests', 'successful', 'tokens', 'activeDays', 'streak']),
+          ...fields(overview, ['requests', 'successful', 'tokens', 'activeDays', 'streak',
+            'credit', 'creditKnownRequests', 'creditMissingRequests']),
           successRate: requests ? successful / requests : 0,
           topModel: overview.topModel ? dimension(object(overview.topModel)) : null,
         },
@@ -110,7 +112,8 @@ export function reportReadTools(api: AssistantReadApi, t: Translate): AssistantR
         payload.cacheRates = rates
       } else if (section === 'apiKeyDetail') {
         const detail = expectObject(data.apiKeyDetail, 'usageReport.apiKeyDetail', t)
-        payload.apiKeyDetail = { ...fields(detail, ['filterValue', 'label', 'requests', 'totalTokens', 'detailsComplete']) }
+        payload.apiKeyDetail = { ...fields(detail, ['filterValue', 'label', 'requests', 'totalTokens', 'detailsComplete',
+          'credit', 'creditKnownRequests', 'creditMissingRequests']) }
         for (const key of ['clients', 'models']) {
           const items = expectRows(detail, key, `usageReport.apiKeyDetail.${key}`, t)
           object(payload.apiKeyDetail)[key] = page(items.slice(offset).map(dimension), offset, limit, items.length)
@@ -121,7 +124,8 @@ export function reportReadTools(api: AssistantReadApi, t: Translate): AssistantR
           if (section !== 'dailyTrend' && section !== 'cacheTrend24h') return dimension(item)
           const models = rows(item.models)
           return {
-            ...fields(item, ['date', 'hour', 'tokens', 'requests', 'totalTokens', 'hitTokens', 'inputTokens', 'rate']),
+            ...fields(item, ['date', 'hour', 'tokens', 'requests', 'totalTokens', 'hitTokens', 'inputTokens', 'rate',
+              'credit', 'creditKnownRequests', 'creditMissingRequests']),
             models: page(models.map(dimension), 0, 10, models.length, 2000),
             ...(section === 'dailyTrend' ? {
               clients: page(rows(item.clients).map(dimension), 0, 10, rows(item.clients).length, 2000),
