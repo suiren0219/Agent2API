@@ -51,7 +51,6 @@ impl RequestStats {
         if !self.retention().request_log_enabled && !had_running {
             return;
         }
-        self.ensure_credit_ready();
         let bounds = self.retention_bounds();
         let guard = self.guard();
         let finished = self.with_conn_mut(&guard, |conn| {

@@ -69,14 +69,14 @@ export type HeatmapRangeData = {
   slots: number
   buckets: HeatmapRangeBucket[]
 }
-export type HeatmapWeek = {
+export type HeatmapWeek = CreditCounters & {
   year: number
   week: number
   requests?: number
   tokens?: number
   costUsd?: number
 }
-export type HeatmapMonth = {
+export type HeatmapMonth = CreditCounters & {
   year: number
   month: number
   requests?: number

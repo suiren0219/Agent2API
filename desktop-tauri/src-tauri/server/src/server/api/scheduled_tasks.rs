@@ -163,6 +163,26 @@ async fn run_now(state: &ServerState, id: &str) -> Response {
             Err(message) => bad_request(message),
         };
     }
+    if id == crate::server::core::ai_dispatch_optimizer::TASK_ID {
+        return match crate::server::core::ai_dispatch_optimizer::run_full_task(
+            state.store().clone(),
+            state.upstream().clone(),
+            true,
+        ) {
+            Ok(detail) => ok_json(json!({
+                "summary": {
+                    "runId": detail.run.id,
+                    "status": detail.run.status,
+                    "total": detail.run.total,
+                    "refreshed": detail.run.refreshed,
+                    "skipped": detail.run.skipped,
+                    "failed": detail.run.failed,
+                },
+                "task": scheduled_tasks::task_by_id(id),
+            })),
+            Err(message) => bad_request(message),
+        };
+    }
     let store = state.store().clone();
     match scheduled_tasks::run_now(&store, state.update(), id).await {
         Ok(summary) => ok_json(json!({

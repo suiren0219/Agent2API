@@ -254,11 +254,17 @@
         var hasTokens = data && typeof data.accessToken === 'string' && data.accessToken
           && typeof data.refreshToken === 'string' && data.refreshToken;
         if (headerMode && hasTokens) {
-          storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
           if (desktop && typeof desktop.panelSessionStore === 'function') {
             desktop.panelSessionStore(data.accessToken, data.refreshToken, data.expiresIn)
-              .catch(function () {});
+              .catch(function () {
+                storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
+              })
+              .finally(function () {
+                window.location.href = postLoginTarget();
+              });
+            return;
           }
+          storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
         } else if (data && Number(data.expiresIn) > 0) {
           try {
             localStorage.setItem(PANEL_AUTH, JSON.stringify({
@@ -437,14 +443,19 @@
             var hasTokens = data && typeof data.accessToken === 'string' && data.accessToken
               && typeof data.refreshToken === 'string' && data.refreshToken;
             if (hasTokens) {
-              storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
-              // 桌面形态：令牌同时交给壳（加密落盘），之后每个管理请求由壳自动
-              // 带上 —— 浏览器 localStorage 在 tauri:// 下也读得到，但壳重启后
-              // 只有它自己存的那份还在（见 panel_session）。
+              // 桌面形态：优先加密交给壳保管并等待落盘后再跳转，避免把明文令牌镜像进 localStorage；
+              // 仅在壳存储异常或非桌面网页中转模式下回落 localStorage。
               if (desktop && typeof desktop.panelSessionStore === 'function') {
                 desktop.panelSessionStore(data.accessToken, data.refreshToken, data.expiresIn)
-                  .catch(function () { /* 存不进：本次会话仍可用，下次启动重新登录 */ });
+                  .catch(function () {
+                    storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
+                  })
+                  .finally(function () {
+                    window.location.href = postLoginTarget();
+                  });
+                return;
               }
+              storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
             } else if (data && Number(data.expiresIn) > 0) {
               // 纯 cookie 模式：令牌不落任何地方（这正是我们想保住的性质），
               // 但**到期时刻要记**——面板页靠它判断何时该主动续期。不记的话

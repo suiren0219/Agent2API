@@ -93,6 +93,7 @@ const SYNCED_RESERVED_KEYS: &[&str] = &[
     "subscriptions",
     "sidebarLayout",
     "scriptPluginIdentities",
+    "aiDispatchOptimizer",
 ];
 
 /// 这个 kv 键要不要进云同步。**唯一判定入口** —— 构建与比较都用它，
@@ -552,6 +553,9 @@ mod tests {
         assert!(!is_synced_kv_key("panelTokens"));
         assert!(!is_synced_kv_key("cloudSync"));
         assert!(!is_synced_kv_key("backgroundTaskState"));
+        // AI 调度优化器：用户配置同步，但本机运行状态/历史分析结果不随云同步上传
+        assert!(is_synced_kv_key("aiDispatchOptimizer"));
+        assert!(!is_synced_kv_key("aiDispatchOptimizerState"));
     }
 
     #[test]

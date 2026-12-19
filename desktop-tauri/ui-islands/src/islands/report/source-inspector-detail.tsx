@@ -266,7 +266,8 @@ export function SourceDetailPane({
   }, [cacheKey, liveSignature, summaryAligned, embedded, hasRemoteDetail, isKey, range, dates?.start, dates?.end, originParam, selected.filterValue, selected.id])
 
   const detail = embedded || (detailState.key === cacheKey ? detailState.detail : cacheRef.current.get(cacheKey)?.detail || null)
-  const loading = hasRemoteDetail && detail === null && !detailState.error
+  const detailError = detailState.key === cacheKey ? detailState.error : ''
+  const loading = hasRemoteDetail && detail === null && !detailError
   const name = sourceName(selected, kind)
   const selectedTokens = Number(selected.totalTokens ?? selected.tokens) || 0
   const share = totalTokensSum > 0 ? selectedTokens / totalTokensSum : 0
@@ -405,7 +406,7 @@ export function SourceDetailPane({
               rows={detail?.clients}
               totalTokens={selectedTokens}
               loading={loading}
-              error={detailState.error}
+              error={detailError}
               note={detail?.detailsComplete === false ? t('部分早期历史明细不完整，无法反推完整来源分布') : undefined}
               onSelectRow={row => onDrilldown({ client: row.id || '' })}
             />
@@ -415,7 +416,7 @@ export function SourceDetailPane({
               rows={detail?.models}
               totalTokens={selectedTokens}
               loading={loading}
-              error={detailState.error}
+              error={detailError}
               onSelectRow={row => onDrilldown({ model: row.model || '' })}
             />
           </>
@@ -427,7 +428,7 @@ export function SourceDetailPane({
               rows={detail?.models}
               totalTokens={selectedTokens}
               loading={loading}
-              error={detailState.error}
+              error={detailError}
               note={detail?.modelsComplete === false ? t('模型分布基于仍保留的请求日志明细统计') : undefined}
               onSelectRow={row => onDrilldown({ model: row.model || '' })}
             />
@@ -437,7 +438,7 @@ export function SourceDetailPane({
               rows={detail?.apiKeys}
               totalTokens={selectedTokens}
               loading={loading}
-              error={detailState.error}
+              error={detailError}
               onSelectRow={row => onDrilldown({ apiKey: row.filterValue || 'unknown' })}
             />
           </>

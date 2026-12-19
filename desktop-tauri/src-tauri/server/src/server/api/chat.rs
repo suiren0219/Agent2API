@@ -385,12 +385,10 @@ pub async fn chat_completions(
 /// `/v1/models` 不消耗模型额度；Key 必须有效（`require_api_key` 已保证），
 /// 列表按同一份鉴权结果的白名单过滤。
 pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
-        match super::model_access::authenticate(&headers, "") {
-            Ok(access) => access.scope,
-            Err(error) => return error.payload_response(),
-        }
-    } else { None };
+    let scope = match super::model_access::authenticate(&headers, "") {
+        Ok(access) => access.scope,
+        Err(error) => return error.payload_response(),
+    };
     let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
     // 异步刷新模型目录，不阻塞响应（对照 Node 的 `void refreshModelCatalog()`）
     spawn_catalog_refresh(&state);
@@ -411,15 +409,13 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
 }
 
 /// GET /claude-desktop/v1/models —— Claude Desktop 3P 专用模型发现入口。
-/// 与 `/v1/models` 共用可选 Key 鉴权与 `KeyScope` 过滤，并将非 Claude 角色模型无状态编码为
+/// 与 `/v1/models` 共用强制 Key 鉴权与 `KeyScope` 过滤，并将非 Claude 角色模型无状态编码为
 /// Claude Desktop 认可的安全路由 ID，避免触发客户端 fail-all 校验拒收整组模型。
 pub async fn list_claude_desktop_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
-        match super::model_access::authenticate(&headers, "") {
-            Ok(access) => access.scope,
-            Err(error) => return error.payload_response(),
-        }
-    } else { None };
+    let scope = match super::model_access::authenticate(&headers, "") {
+        Ok(access) => access.scope,
+        Err(error) => return error.payload_response(),
+    };
     let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
     spawn_catalog_refresh(&state);
     json_response(crate::server::core::claude_desktop_models::desktop_models_view(&body))

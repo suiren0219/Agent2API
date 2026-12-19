@@ -66,10 +66,10 @@ fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
         source_stats_version: row.get(11)?,
         cost_usd: row.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
         unpriced_requests: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
-        credit: CreditAccum {
-            sum: row.get::<_, Option<f64>>(15)?.unwrap_or(0.0),
-            known: row.get::<_, Option<i64>>(16)?.unwrap_or(0),
-        },
+        credit: CreditAccum::sanitized(
+            row.get::<_, Option<f64>>(15)?.unwrap_or(0.0),
+            row.get::<_, Option<i64>>(16)?.unwrap_or(0),
+        ),
         credit_stats_version: row.get::<_, Option<i64>>(17)?.unwrap_or(0),
     })
 }
@@ -92,10 +92,10 @@ pub(super) fn select_daily_sources(
         day.api_key_stats = decode_accum::<ApiKeyAccum>(&row.get::<_, String>(5)?);
         day.cost_usd = row.get::<_, Option<f64>>(6)?.unwrap_or(0.0);
         day.unpriced_requests = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
-        day.credit = CreditAccum {
-            sum: row.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
-            known: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-        };
+        day.credit = CreditAccum::sanitized(
+            row.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+            row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+        );
         Ok(day)
     };
     if let Some((start, end)) = range {

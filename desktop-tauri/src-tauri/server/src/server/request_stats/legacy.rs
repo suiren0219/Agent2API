@@ -80,7 +80,7 @@ pub(crate) fn parse_daily_jsonl(text: &str) -> BTreeMap<String, DailyEntry> {
                 existing.credit.merge(&item.credit);
                 existing.credit_stats_version = existing
                     .credit_stats_version
-                    .max(item.credit_stats_version);
+                    .min(item.credit_stats_version);
                 for acc in item.model_tokens {
                     push_model_accum(
                         &mut existing.model_tokens,

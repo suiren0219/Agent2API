@@ -137,11 +137,13 @@ function RequestDetail({
   const navEntries = Array.isArray(nav?.entries) ? nav.entries : []
   const initialIndex = typeof nav?.index === 'number' && nav.index >= 0 && nav.index < navEntries.length ? nav.index : -1
 
+  // 每个 RequestDetail 实例维护独立请求序号，避免分栏面板与弹窗并发打开时互相把对方标成 stale。
+  const localSeqRef = React.useRef<number>(initialToken > 0 ? initialToken : 1)
   const [target, setTarget] = React.useState<ActiveTarget>({
     id: initialId,
     row: initialRow,
     index: initialIndex,
-    token: initialToken,
+    token: localSeqRef.current,
   })
   const [detailRow, setDetailRow] = React.useState<RequestRow | null>(initialRow)
   const [detailLoading, setDetailLoading] = React.useState<boolean>(
@@ -163,6 +165,47 @@ function RequestDetail({
   const scrollTops = React.useRef<Record<TabKey, number>>({ detail: 0, route: 0, preview: 0, raw: 0 })
   const savedScrollTabs = React.useRef<Record<TabKey, boolean>>({ detail: false, route: false, preview: false, raw: false })
   const latestPayloadsRef = React.useRef<{ raw: RawState; debug: DebugState }>({ raw: 'idle', debug: 'idle' })
+  const activeTabRef = React.useRef<TabKey>(DEFAULT_TAB)
+  activeTabRef.current = active
+  const lastPropIdentityRef = React.useRef<string>(`${initialId}:${initialRow?.rowId ?? ''}:${initialRow?.ts ?? ''}`)
+  const targetIdentityRef = React.useRef<string>(`${initialId}:${initialRow?.rowId ?? ''}:${initialRow?.ts ?? ''}`)
+
+  // 外部列表点击切换到另一条记录时同步内部状态（不销毁组件，保留用户当前所在的 Tab）。
+  const propIdentity = `${initialId}:${initialRow?.rowId ?? ''}:${initialRow?.ts ?? ''}`
+  React.useEffect(() => {
+    if (propIdentity === lastPropIdentityRef.current) {
+      if (initialIndex !== target.index) {
+        setTarget(prev => (prev.index === initialIndex ? prev : { ...prev, index: initialIndex }))
+      }
+      return
+    }
+    lastPropIdentityRef.current = propIdentity
+    if (propIdentity === targetIdentityRef.current) {
+      if (initialIndex !== target.index) {
+        setTarget(prev => (prev.index === initialIndex ? prev : { ...prev, index: initialIndex }))
+      }
+      return
+    }
+    targetIdentityRef.current = propIdentity
+    const nextToken = ++localSeqRef.current
+    const curTab = activeTabRef.current
+    const nextTab: TabKey = curTab === 'raw' && (!initialId || initialRow?.origin === 'local_direct')
+      ? DEFAULT_TAB
+      : curTab
+    scrollTops.current = { detail: 0, route: 0, preview: 0, raw: 0 }
+    savedScrollTabs.current = { detail: false, route: false, preview: false, raw: false }
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+    setTarget({ id: initialId, row: initialRow, index: initialIndex, token: nextToken })
+    setDetailRow(initialRow)
+    setDetailLoading(Boolean(initialRow ? initialRow.detailsLoaded === false && (initialRow.rowId || initialId) : initialId))
+    setActive(nextTab)
+    setVisitedTabs(new Set([nextTab]))
+    setRaw('idle')
+    setDebug('idle')
+    setRawHint('')
+    setActionHint('')
+    setTerminate('idle')
+  }, [propIdentity, initialId, initialRow, initialIndex, target.index])
 
   React.useEffect(() => {
     latestPayloadsRef.current = { raw, debug }
@@ -181,7 +224,8 @@ function RequestDetail({
     if (nextIndex < 0 || nextIndex >= navEntries.length) return
     const nextRow = navEntries[nextIndex]
     const nextId = nextRow?.id ? String(nextRow.id) : ''
-    const nextToken = ++seq
+    const nextToken = ++localSeqRef.current
+    targetIdentityRef.current = `${nextId}:${nextRow?.rowId ?? ''}:${nextRow?.ts ?? ''}`
     const nextTab: TabKey = active === 'raw' && (!nextId || nextRow?.origin === 'local_direct')
       ? DEFAULT_TAB
       : active
@@ -208,7 +252,7 @@ function RequestDetail({
 
   const fetchDetail = React.useCallback(async (activeTarget: ActiveTarget) => {
     const { id, row, token } = activeTarget
-    const isStale = () => !aliveRef.current || token !== seq
+    const isStale = () => !aliveRef.current || token !== localSeqRef.current
     const getDetail = api().getStatsRequestDetail
     if (typeof getDetail !== 'function') return
     const rowId = Number(row?.rowId)
@@ -226,7 +270,7 @@ function RequestDetail({
   // 默认只拉取请求基础详情，不预加载预览正文和原始报文
   React.useEffect(() => {
     const { id, row, token } = target
-    const isStale = () => !aliveRef.current || token !== seq
+    const isStale = () => !aliveRef.current || token !== localSeqRef.current
     const needsDetail = Boolean(row ? row.detailsLoaded === false && (row.rowId || id) : id)
 
     async function loadDetail() {
@@ -257,7 +301,7 @@ function RequestDetail({
 
   const loadRaw = React.useCallback(async () => {
     const { id, row, token } = target
-    const isStale = () => !aliveRef.current || token !== seq
+    const isStale = () => !aliveRef.current || token !== localSeqRef.current
     if (!id) {
       setRaw('gone')
       return
@@ -295,7 +339,7 @@ function RequestDetail({
 
   const loadDebug = React.useCallback(async () => {
     const { id, token } = target
-    const isStale = () => !aliveRef.current || token !== seq
+    const isStale = () => !aliveRef.current || token !== localSeqRef.current
     if (!id) {
       setDebug('gone')
       setRawHint('')
@@ -358,7 +402,7 @@ function RequestDetail({
     const token = target.token
     // 明细收尾先写主表再提交下游正文，稍等片刻再拉取避免撞上极短的落库间隙
     const timer = window.setTimeout(() => {
-      if (!aliveRef.current || token !== seq) return
+      if (!aliveRef.current || token !== localSeqRef.current) return
       const current = latestTabStateRef.current
       if (current.visitedTabs.has('preview') && current.raw === 'gone') {
         void current.loadRaw()
@@ -682,7 +726,6 @@ export function RequestDetailInline({
   onClose: () => void
   onPopout?: (id: string, row: RequestRow | null, index: number) => void
 }) {
-  const token = React.useMemo(() => ++seq, [id, row?.rowId, row?.ts])
   const nav = React.useMemo<DetailNavOptions>(() => ({
     entries,
     index,
@@ -691,10 +734,9 @@ export function RequestDetailInline({
   }), [entries, index, onSelectKey, onClose])
   return (
     <RequestDetailShell
-      key={`${id}:${row?.rowId ?? ''}:${row?.ts ?? ''}`}
       initialId={id}
       initialRow={row}
-      initialToken={token}
+      initialToken={1}
       mode='inline'
       nav={nav}
       onClose={onClose}

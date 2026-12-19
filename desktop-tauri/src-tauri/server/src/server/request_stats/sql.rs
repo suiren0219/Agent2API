@@ -864,7 +864,7 @@ pub(super) fn select_between(
     // 另一处忘了），而它们的差异只有一个布尔条件
     let filter = if exclude_tests { " AND is_test = 0" } else { "" };
     let sql = format!(
-        "SELECT {REQUEST_COLUMNS} FROM requests WHERE ts >= ?1 AND ts <= ?2{filter} \
+        "SELECT {REQUEST_COLUMNS} FROM requests WHERE ts >= ?1 AND ts <= ?2 AND stats_cleared = 0{filter} \
          ORDER BY ts ASC, row_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -898,7 +898,7 @@ pub(super) fn select_between_with_row_id(
 ) -> rusqlite::Result<Vec<(i64, RequestEntry)>> {
     let filter = if exclude_tests { " AND is_test = 0" } else { "" };
     let sql = format!(
-        "SELECT {REQUEST_REPRICE_COLUMNS}, row_id FROM requests WHERE ts >= ?1 AND ts <= ?2{filter} \
+        "SELECT {REQUEST_REPRICE_COLUMNS}, row_id FROM requests WHERE ts >= ?1 AND ts <= ?2 AND stats_cleared = 0{filter} \
          ORDER BY ts ASC, row_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;

@@ -1137,29 +1137,36 @@ pub(super) fn heatmap(daily: &BTreeMap<String, DailyEntry>, today: NaiveDate) ->
 
 /// 跨年按周热力图聚合（每年固定 52 周，周号 1..=52，基于 `request_daily` 全量历史，突破 365 天限制）。
 pub(super) fn heatmap_weeks(daily: &BTreeMap<String, DailyEntry>) -> Vec<Value> {
-    let mut by_week: BTreeMap<(i32, u32), (i64, i64, f64)> = BTreeMap::new();
+    let mut by_week: BTreeMap<(i32, u32), (i64, i64, f64, CreditAccum)> = BTreeMap::new();
     for (key, day) in daily {
-        if day.requests <= 0 && day.tokens <= 0 && day.cost_usd <= 0.0 {
+        if day.requests <= 0 && day.tokens <= 0 && day.cost_usd <= 0.0 && day.credit.known <= 0 {
             continue;
         }
         let Ok(date) = NaiveDate::parse_from_str(key, "%Y-%m-%d") else {
             continue;
         };
         let week = ((date.ordinal0() / 7) + 1).min(52);
-        let entry = by_week.entry((date.year(), week)).or_insert((0, 0, 0.0));
+        let entry = by_week
+            .entry((date.year(), week))
+            .or_insert((0, 0, 0.0, CreditAccum::default()));
         entry.0 += day.requests;
         entry.1 += day.tokens;
         entry.2 += day.cost_usd;
+        entry.3.merge(&day.credit);
     }
     by_week
         .into_iter()
-        .map(|((year, week), (requests, tokens, cost_usd))| {
+        .map(|((year, week), (requests, tokens, cost_usd, credit_accum))| {
+            let (credit, credit_known, credit_missing) = credit_accum.coverage(requests);
             json!({
                 "year": year,
                 "week": week,
                 "requests": requests,
                 "tokens": tokens,
                 "costUsd": cost_usd,
+                "credit": credit,
+                "creditKnownRequests": credit_known,
+                "creditMissingRequests": credit_missing,
             })
         })
         .collect()
@@ -1167,28 +1174,35 @@ pub(super) fn heatmap_weeks(daily: &BTreeMap<String, DailyEntry>) -> Vec<Value> 
 
 /// 跨年按月热力图聚合（每年 1..=12 月，基于 `request_daily` 全量历史）。
 pub(super) fn heatmap_months(daily: &BTreeMap<String, DailyEntry>) -> Vec<Value> {
-    let mut by_month: BTreeMap<(i32, u32), (i64, i64, f64)> = BTreeMap::new();
+    let mut by_month: BTreeMap<(i32, u32), (i64, i64, f64, CreditAccum)> = BTreeMap::new();
     for (key, day) in daily {
-        if day.requests <= 0 && day.tokens <= 0 && day.cost_usd <= 0.0 {
+        if day.requests <= 0 && day.tokens <= 0 && day.cost_usd <= 0.0 && day.credit.known <= 0 {
             continue;
         }
         let Ok(date) = NaiveDate::parse_from_str(key, "%Y-%m-%d") else {
             continue;
         };
-        let entry = by_month.entry((date.year(), date.month())).or_insert((0, 0, 0.0));
+        let entry = by_month
+            .entry((date.year(), date.month()))
+            .or_insert((0, 0, 0.0, CreditAccum::default()));
         entry.0 += day.requests;
         entry.1 += day.tokens;
         entry.2 += day.cost_usd;
+        entry.3.merge(&day.credit);
     }
     by_month
         .into_iter()
-        .map(|((year, month), (requests, tokens, cost_usd))| {
+        .map(|((year, month), (requests, tokens, cost_usd, credit_accum))| {
+            let (credit, credit_known, credit_missing) = credit_accum.coverage(requests);
             json!({
                 "year": year,
                 "month": month,
                 "requests": requests,
                 "tokens": tokens,
                 "costUsd": cost_usd,
+                "credit": credit,
+                "creditKnownRequests": credit_known,
+                "creditMissingRequests": credit_missing,
             })
         })
         .collect()

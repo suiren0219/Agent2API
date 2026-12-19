@@ -265,27 +265,40 @@ type CreditData = { report: CreditReport | null; error: string | null }
 
 const EMPTY_CREDIT: CreditData = { report: null, error: null }
 
-/** 轻量报表指纹：O(1) 避免每轮轮询对整棵大 JSON 做全量 stringify 常驻字符串。 */
+/** 轻量报表指纹：覆盖概览、缓存四档、热力图与趋势末项，避免轮询全量 JSON.stringify 又不错过局部变化。 */
 function summaryFingerprint(payload: StatsSummary): string {
   const ov = payload.overview
   const lastHour = payload.cacheTrend24h?.[payload.cacheTrend24h.length - 1]
   const lastDay = payload.dailyTrend?.[payload.dailyTrend.length - 1]
+  const lastHeat = payload.heatmap?.[payload.heatmap.length - 1]
+  const cr = payload.cacheRates
+  const cacheSig = cr
+    ? ['10m', '1h', '24h', '7d']
+      .map(w => `${cr[w]?.hitTokens ?? 0}/${cr[w]?.inputTokens ?? 0}`)
+      .join(',')
+    : ''
   return [
     payload.range ?? '',
     payload.startDate ?? '',
     payload.endDate ?? '',
     payload.origin ?? '',
+    payload.hasLocalDirect ? '1' : '0',
     payload.currency ?? '',
     payload.exchangeRate ?? '',
     ov?.requests ?? 0,
     ov?.successful ?? 0,
     ov?.tokens ?? 0,
+    ov?.activeDays ?? 0,
+    ov?.streak ?? 0,
+    ov?.topModel?.model ?? '',
+    ov?.topModel?.tokens ?? 0,
     ov?.cacheReadTokens ?? '',
     ov?.costUsd ?? 0,
     ov?.credit ?? '',
     ov?.creditKnownRequests ?? '',
     ov?.creditMissingRequests ?? '',
     payload.apiKeys?.length ?? 0,
+    payload.clients?.length ?? 0,
     payload.clientIps?.length ?? 0,
     payload.models?.length ?? 0,
     payload.providers?.length ?? 0,
@@ -294,9 +307,17 @@ function summaryFingerprint(payload: StatsSummary): string {
     lastDay?.date ?? '',
     lastDay?.requests ?? 0,
     lastDay?.tokens ?? 0,
+    lastDay?.credit ?? '',
+    payload.heatmap?.length ?? 0,
+    lastHeat?.date ?? '',
+    lastHeat?.credit ?? '',
+    payload.heatmapWeeks?.length ?? 0,
+    payload.heatmapMonths?.length ?? 0,
     lastHour?.hour ?? '',
     lastHour?.requests ?? 0,
     lastHour?.hitTokens ?? 0,
+    lastHour?.tokensPerSec ?? '',
+    cacheSig,
   ].join('|')
 }
 
@@ -385,6 +406,15 @@ function ReportPage() {
   const loadingRef = React.useRef(0)
   /** 积分报表的「最后一次请求胜出」序号（语义同 loadPanel 里的 seq；它写在回调里，这里声明在组件作用域） */
   const creditSeq = React.useRef(0)
+  const liveKeysSeq = React.useRef(0)
+  const mountedRef = React.useRef(true)
+  const viewTabRef = React.useRef<ReportViewTab>(viewTab)
+  viewTabRef.current = viewTab
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const applyData = React.useCallback((next: PageData, signature: string) => {
     signatureRef.current = signature
@@ -403,27 +433,32 @@ function ReportPage() {
    */
   const loadCredits = React.useCallback(async (requested: string): Promise<void> => {
     const api = shared().workbuddyDesktop
-    if (typeof api?.getStatsCredits !== 'function') return
+    if (typeof api?.getStatsCredits !== 'function') {
+      if (mountedRef.current) setCreditLoading(false)
+      return
+    }
     const token = ++creditSeq.current
     const dates = requested === CUSTOM_RANGE ? customRef.current : undefined
     try {
       const payload = await api.getStatsCredits(requested, dates)
-      if (token !== creditSeq.current) return
+      if (!mountedRef.current || token !== creditSeq.current) return
       if (!payload || typeof payload !== 'object') throw new Error(t('后端未返回积分报表数据'))
       setCredit({ report: payload, error: null })
     } catch (error) {
-      if (token !== creditSeq.current) return
+      if (!mountedRef.current || token !== creditSeq.current) return
       setCredit({ report: null, error: errorMessage(error) || t('未知错误') })
     } finally {
-      if (token === creditSeq.current) setCreditLoading(false)
+      if (mountedRef.current && token === creditSeq.current) setCreditLoading(false)
     }
   }, [])
 
   const loadLiveKeys = React.useCallback(async (): Promise<void> => {
     const api = shared().workbuddyDesktop
     if (typeof api?.getKeys !== 'function') return
+    const token = ++liveKeysSeq.current
     try {
       const payload = await api.getKeys()
+      if (!mountedRef.current || token !== liveKeysSeq.current) return
       const list = Array.isArray(payload?.keys) ? payload.keys : []
       const map = new Map<string, LiveKeyInfo>()
       for (const item of list) {
@@ -457,8 +492,8 @@ function ReportPage() {
     // 自定义区间的两个日期跟在这条请求上（后端只在 range=custom 时读它们；
     // 其余档位不带，避免出现「档位与日期各说各话」的请求）
     const dates = requested === CUSTOM_RANGE ? customRef.current : undefined
-    // 积分报表与每 Key 实时并发并行刷新：不阻塞主报表渲染
-    void loadCredits(requested)
+    // 积分快照报表按需加载（仅在「积分与账单」页签激活时拉取）；实时并发并行刷新
+    if (viewTabRef.current === 'credits') void loadCredits(requested)
     void loadLiveKeys()
     try {
       const api = shared().workbuddyDesktop
@@ -682,9 +717,13 @@ function ReportPage() {
     (hour.models || []).map(row => ({ model: row.model, label: row.label, tokens: row.tokens })))), [modelList, summary?.cacheTrend24h])
 
   const changeViewTab = React.useCallback((next: ReportViewTab) => {
+    viewTabRef.current = next
     setViewTab(next)
     try { sessionStorage.setItem(REPORT_VIEW_KEY, next) } catch { /* ignore */ }
-  }, [])
+    if (next === 'credits') {
+      void loadCredits(rangeRef.current)
+    }
+  }, [loadCredits])
 
   const viewOptions = React.useMemo<readonly SegmentedControlOption<ReportViewTab>[]>(() => {
     const sourceCount = (summary?.apiKeys?.length || 0) + (summary?.clientIps?.length || 0)
@@ -796,6 +835,8 @@ function ReportPage() {
             {credit.report || credit.error ? (
               <CreditPanel report={credit.report} error={credit.error} loading={creditLoading ? loadingBlock : null}
                 badge={renderAccountBadge} resolveLabel={resolveCreditLabel} />
+            ) : creditLoading && typeof shared().workbuddyDesktop?.getStatsCredits === 'function' ? (
+              <div className='report-card py-8'>{loadingBlock}</div>
             ) : (
               <Empty className='report-card py-8'>{t('当前后端未提供按账号积分快照报表，上方已展示各提供商请求级积分聚合。')}</Empty>
             )}

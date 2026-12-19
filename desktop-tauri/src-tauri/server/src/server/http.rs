@@ -1228,14 +1228,10 @@ pub fn gateway_router(state: ServerState) -> Router {
         .with_state(state.clone());
 
     let open = Router::new()
-        .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
-        .route("/v1beta/models", get(api::gemini::list_models))
         .route("/v1/images/files/{id}", get(api::images::download))
-        // Ollama 兼容探针与模型元数据接口（免鉴权只读，带 Key 时按 KeyScope 过滤，与 /v1/models 同口径）
+        // Ollama 极简只读探针（不暴露模型清单）
         .route("/api/version", get(api::ollama::version))
-        .route("/api/tags", get(api::ollama::tags))
         .route("/api/ps", get(api::ollama::ps))
-        .route("/api/show", post(api::ollama::show))
         // 工具服务的元数据与 REST 端点：GET 是免鉴权的服务说明；POST 由 handler
         // 自己校验网关 Key（与 /skill、/mcp 同一口径），所以放在不挂统一中间件的
         // 这一组 —— 放进 guarded 反而会被 `require_api_key` 的「/api/ 需面板会话
@@ -1265,9 +1261,17 @@ pub fn gateway_router(state: ServerState) -> Router {
     // 对应能力，这里给带 `estimated: true` 的估算（见该函数说明）—— 给 404
     // 会让客户端按「网关不支持」处理，比一个粗略数字更糟。
     let inference = Router::new()
-        // `/v1/models` 与对话入口同一把 Key 闸门（本地安全补丁）：匿名或无效 Key
-        // 返回 401，有效 Key 按原有白名单返回模型清单。
+        // 模型发现端点统一走与对话入口同一把 Key 闸门（finding #79 加固）：
+        // 匿名或无效 Key 一律 401，有效 Key 按 KeyScope 白名单返回模型清单。
         .route("/v1/models", get(api::chat::list_models))
+        .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
+        .route("/v1beta/models", get(api::gemini::list_models))
+        .route("/api/tags", get(api::ollama::tags))
+        .route(
+            "/api/show",
+            post(api::ollama::show)
+                .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
+        )
         .route("/v1/chat/completions", post(api::chat::chat_completions))
         .route("/openai/v1/chat/completions", post(api::chat::chat_completions))
         .route("/api/chat", post(api::ollama::chat))
@@ -1281,7 +1285,7 @@ pub fn gateway_router(state: ServerState) -> Router {
         .route("/claude-desktop/v1/messages", post(api::protocol::claude_desktop_messages_endpoint))
         // GET /v1beta/models/{*spec} 与 POST /v1beta/models/{*spec} 共享同一通配路径，
         // 必须登记在同一个 Router 的同一条 route 上避免 matchit 合并冲突；
-        // GET 在 require_api_key 中免拦截，由 get_model 自行做可选 KeyScope 鉴权。
+        // GET 与 POST 统一经 require_api_key 校验 Gemini 凭证（GET 只验 Key、不扣用量租约）。
         .route(
             "/v1beta/models/{*spec}",
             get(api::gemini::get_model).post(api::gemini::dispatch_model_action),
@@ -1587,20 +1591,25 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     if path.starts_with("/v1/")
         || path.starts_with("/claude-desktop/v1/")
         || path == "/api/chat"
+        || path == "/api/tags"
+        || path == "/api/show"
         || path == "/openai/v1/chat/completions"
     {
         // `GET /v1/responses` 是 WebSocket 握手入口（或返回 426 的普通探针），
         // 握手阶段只验 Key 有效性，不预占单次调用的用量租约；每轮真实
         // `response.create` 对话由 `responses_ws` 逐轮执行 `authenticate_call`。
-        // `GET /v1/models` 是只读探针（2026-11-19 收紧为强制鉴权，本地补丁）：
-        // 不消耗模型额度，因此走 `authenticate` 只验 Key、不预占并发/用量租约
-        // —— 超额 Key 也应能拿到 200 的模型清单（与 keys_api 契约一致）。
+        // 模型发现与元数据端点（`/v1/models`、`/claude-desktop/v1/models`、`/api/tags`、`/api/show`）
+        // 不消耗模型额度，走 `authenticate` 只验 Key、不预占并发/用量租约
+        // —— 超额 Key 也能拿到 200，匿名或无效 Key 一律 401。
         let is_responses_ws_handshake =
             path == "/v1/responses" && *request.method() == Method::GET;
         let access = if path == "/v1/messages/count_tokens"
             || path == "/claude-desktop/v1/messages/count_tokens"
             || is_responses_ws_handshake
             || path == "/v1/models"
+            || path == "/claude-desktop/v1/models"
+            || path == "/api/tags"
+            || path == "/api/show"
         {
             api::model_access::authenticate(request.headers(), "")
         } else {
@@ -1619,9 +1628,6 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     if path.starts_with("/v1beta/") {
-        if *request.method() == Method::GET {
-            return next.run(request).await;
-        }
         let is_generate_call = *request.method() == Method::POST
             && (path.ends_with(":generateContent")
                 || path.ends_with(":streamGenerateContent")
@@ -2402,10 +2408,22 @@ mod body_limit_tests {
                 crate::test_support::runtime().block_on(async {
                     let (router, _directory) = gateway();
 
-                    // 1. GET /v1beta/models 无 Key 返回 { models: [...] }
+                    // 1. GET /v1beta/models 无 Key 返回 401 UNAUTHENTICATED，带有效 Key 返回 { models: [...] }
                     let req = Request::builder()
                         .method(Method::GET)
                         .uri("/v1beta/models")
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 401);
+                    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1beta/models")
+                        .header("x-goog-api-key", KEY)
                         .body(Body::empty())
                         .unwrap();
                     let resp = router.clone().oneshot(req).await.unwrap();
@@ -2413,10 +2431,22 @@ mod body_limit_tests {
                     let body = json_body(resp).await;
                     assert!(body["models"].is_array());
 
-                    // 1b. GET /v1beta/models/{*spec} 无 Key 放行（不存在时返回 Gemini 404），带无效 Key 返回 401
+                    // 1b. GET /v1beta/models/{*spec} 无 Key / 无效 Key 均返回 401；有效 Key 不存在模型返回 Gemini 404
                     let req = Request::builder()
                         .method(Method::GET)
                         .uri("/v1beta/models/nonexistent-gemini-model")
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 401);
+                    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1beta/models/nonexistent-gemini-model")
+                        .header("x-goog-api-key", KEY)
                         .body(Body::empty())
                         .unwrap();
                     let resp = router.clone().oneshot(req).await.unwrap();
@@ -2482,6 +2512,64 @@ mod body_limit_tests {
                     let body = json_body(resp).await;
                     assert_eq!(body["error"]["code"], 404);
                     assert_eq!(body["error"]["status"], "NOT_FOUND");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn model_discovery_endpoints_require_api_key() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::model_discovery_endpoints_require_api_key"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+
+                    for (method, path, body) in [
+                        (Method::GET, "/v1/models", ""),
+                        (Method::GET, "/claude-desktop/v1/models", ""),
+                        (Method::GET, "/v1beta/models", ""),
+                        (Method::GET, "/v1beta/models/nonexistent-model", ""),
+                        (Method::GET, "/api/tags", ""),
+                        (Method::POST, "/api/show", r#"{"model":"gpt-4o"}"#),
+                    ] {
+                        // 匿名访问一律 401
+                        let anon = Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap();
+                        let resp = router.clone().oneshot(anon).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "anonymous {method} {path}");
+
+                        // 无效 Key 一律 401
+                        let bad = Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .header("content-type", "application/json")
+                            .header("x-api-key", "invalid-key")
+                            .body(Body::from(body))
+                            .unwrap();
+                        let resp = router.clone().oneshot(bad).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "bad key {method} {path}");
+
+                        // 有效 Key 放行（不存在的单模型为 404，其余为 200）
+                        let ok = Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .header("content-type", "application/json")
+                            .header("x-api-key", KEY)
+                            .body(Body::from(body))
+                            .unwrap();
+                        let resp = router.clone().oneshot(ok).await.unwrap();
+                        let expected = if path == "/v1beta/models/nonexistent-model" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::OK
+                        };
+                        assert_eq!(resp.status(), expected, "valid key {method} {path}");
+                    }
                 });
             },
         );

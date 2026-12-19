@@ -223,6 +223,11 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     "accountWarmupState",
     // Codex 重置卡未决兑换记录（防网络超时重试重复扣卡，core::providers::codex_subscription::reset_credits）。
     "codexResetCreditPending",
+    // AI 调度优化器配置与本机运行状态（core::ai_dispatch_optimizer）：
+    // 必须登记为保留键，避免保存普通网关配置时被 `config::sql::write_conn` 误删，
+    // 也防止 `aiDispatchOptimizerState` 泄漏到 GET /api/config 或随云同步外传。
+    "aiDispatchOptimizer",
+    "aiDispatchOptimizerState",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
@@ -1005,7 +1010,9 @@ ALTER TABLE requests ADD COLUMN credit REAL;
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current == SCHEMA_VERSION {
-        // 已是最新版：什么都不做（全新库跑完建表之后、已升级的库每次启动都走这里）。
+        // 已是最新版：对已停留在 v53 的存量库幂等检查 idx_requests_summary 是否已覆盖 credit 列
+        // （已覆盖则仅读 pragma 立即返回，不写库）。
+        ensure_summary_credit_index(conn)?;
         return Ok(());
     }
     if current > SCHEMA_VERSION {
@@ -1065,6 +1072,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
+    // 对已停留在 v53 的存量库也做一次幂等索引检查：把 `credit` 列纳入 `idx_requests_summary`，
+    // 保证 `cache_report::select_summary_rows` 保持纯覆盖索引扫描（不升级 SCHEMA_VERSION）。
+    ensure_summary_credit_index(conn)?;
     if cleaned_raw_rows > 0 {
         // ── 删完之后顺手 VACUUM 一次（v13 的「省空间」在这里真正落地）──
         // `DELETE` 只是把行标成空闲页，库文件**不会缩小** —— 对「升级后马上想
@@ -1224,7 +1234,37 @@ fn v53_upgrade_request_credit_columns(conn: &Connection) -> rusqlite::Result<()>
             conn.execute_batch(ddl)?;
         }
     }
+    ensure_summary_credit_index(conn)?;
     Ok(())
+}
+
+/// 确保 `idx_requests_summary` 覆盖 `credit` 列（幂等：已覆盖或尚未建表则跳过，零写入开销）。
+fn ensure_summary_credit_index(conn: &Connection) -> rusqlite::Result<()> {
+    let has_table: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'requests'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table == 0 {
+        return Ok(());
+    }
+    let has_credit: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_index_info('idx_requests_summary') WHERE name = 'credit'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_credit > 0 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_requests_summary;
+         CREATE INDEX idx_requests_summary ON requests(
+           is_test, stats_cleared, ts, model, upstream_model, total_tokens, cache_read_tokens, prompt_tokens,
+           completion_tokens, status, error, origin, cost_usd,
+           is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms,
+           credit
+         );",
+    )
 }
 
 /// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。

@@ -4,10 +4,7 @@ name: build-patched-image
 #
 # 触发：
 #   - 手动 workflow_dispatch（产物上传到 Actions Artifacts）
-#   - push tag 'v372-patch.*'（产物发布到 GitHub Release）
-#
-# 产物：agent2api-3.7.2-credit-fix-amd64.tar.gz + sha256
-# 镜像内不含任何密钥/凭据；源码来自本仓库当前提交（含 4 补丁）。
+#   - push tag 'v372-patch.*'（经完整测试门禁后发布到 GitHub Release）
 
 on:
   workflow_dispatch:
@@ -16,19 +13,74 @@ on:
       - 'v372-patch.*'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-patched-image-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build:
+  verify:
+    name: Verify (Frontend + Monitor + Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Setup Node 20
+      - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/ui-islands/package-lock.json
+
+      - name: Frontend typecheck, build & unit tests
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/ui-islands ci
+          npm --prefix desktop-tauri/ui-islands run build
+          npm --prefix desktop-tauri/ui-islands test
+
+      - name: Monitor Python syntax & unit tests
+        run: |
+          python3 -m py_compile monitor/key_conc.py
+          python3 -m unittest discover -s monitor -p "test_*.py" -v
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --lib
+
+  build:
+    name: Build Docker image (linux/amd64)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/ui-islands/package-lock.json
 
       # ui-kit 以源码方式被 ui-islands 引用（vite alias），必须先装
       - name: Build UI (ui-kit + ui-islands)
@@ -37,23 +89,18 @@ jobs:
           npm --prefix desktop-tauri/ui-islands ci
           npm --prefix desktop-tauri/ui-islands run build
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-
-      - name: Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop-tauri/src-tauri
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Build image (linux/amd64)
         run: |
+          IMAGE_TAG="${GITHUB_REF_NAME:-3.7.2-credit-fix}"
           docker buildx build --platform linux/amd64 \
             -f Dockerfile.372-credit-fix \
+            --build-arg IMAGE_REVISION="${GITHUB_SHA}" \
+            --build-arg IMAGE_VERSION="${IMAGE_TAG}" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
             -t agent2api:3.7.2-credit-fix \
             --load .
 
@@ -63,8 +110,7 @@ jobs:
           sha256sum agent2api-3.7.2-credit-fix-amd64.tar.gz > agent2api-3.7.2-credit-fix-amd64.tar.gz.sha256
           ls -lh agent2api-3.7.2-credit-fix-amd64.tar.gz*
 
-      - name: Upload artifacts (manual run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Upload image artifact
         uses: actions/upload-artifact@v4
         with:
           name: agent2api-3.7.2-credit-fix-amd64
@@ -73,8 +119,21 @@ jobs:
             agent2api-3.7.2-credit-fix-amd64.tar.gz.sha256
           retention-days: 14
 
+  release:
+    name: Publish GitHub Release (tag run)
+    needs: build
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: agent2api-3.7.2-credit-fix-amd64
+
       - name: Release (tag run)
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v2
         with:
           files: |

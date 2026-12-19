@@ -226,14 +226,18 @@ export const ApiKeyQuickCard = React.memo(function ApiKeyQuickCard({
     const statsList = Array.isArray(summary?.apiKeys) ? summary.apiKeys : []
     if (!liveKeys || !liveKeys.size) return statsList
     // 把尚未产生历史统计但正在运行或已启用的 Key 也合进来，保证“每把 Key = 一个用户”不漏人
-    const seen = new Set(statsList.map(row => row.id || row.filterValue || ''))
+    const seen = new Set<string>()
+    for (const row of statsList) {
+      if (row.id) seen.add(row.id)
+      if (row.filterValue) seen.add(row.filterValue)
+    }
     const extra: StatsGroup[] = []
     liveKeys.forEach(info => {
-      if (seen.has(info.id)) return
+      if (seen.has(info.id) || seen.has(`key:${info.id}`)) return
       if (!info.enabled && info.inFlight <= 0) return
       extra.push({
         id: info.id,
-        filterValue: info.id,
+        filterValue: `key:${info.id}`,
         label: info.name || info.id,
         source: 'key',
         state: info.enabled ? 'enabled' : 'disabled',

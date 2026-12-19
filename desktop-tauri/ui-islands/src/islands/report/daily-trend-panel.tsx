@@ -76,20 +76,26 @@ export const ReportDailyTrend = React.memo(function ReportDailyTrend({ summary, 
 
   const trendData = React.useMemo(() => {
     const all = (summary?.dailyTrend || []) as Parameters<typeof dailyTrendData>[0]
-    // 筛选单个维度项时，当天的 totals 也必须收窄到这一项：否则柱子里会凭空
-    // 多出一段「未知」余量，把「只看 hy4free」画成「hy4free + 其它」。
+    // 筛选单个维度项时，当天的全部统计（tokens/requests/costUsd/success/credit）都必须按该项重建，
+    // 绝不能继承整天的 costUsd/success/failures 或凭空多出「未知」余量。
     const days = selected === '__all__' ? all : all.map(day => {
       const items = (day[dimension] || []).filter(item => dimensionIdentity(item as DimensionRow, dimension) === selected)
-      const tokens = items.reduce((sum, item) => sum + (Number(item.tokens) || 0), 0)
-      const requests = items.reduce((sum, item) => sum + (Number(item.requests) || 0), 0)
+      const normalized = items.map(item => ({
+        ...item,
+        totalTokens: Number(item.totalTokens ?? item.tokens) || 0,
+      }))
+      const u = sumUsage(normalized)
       const knownValues = items.map(item => creditValue(item.credit)).filter((value): value is number => value != null)
       const hasKnown = items.some(item => item.creditKnownRequests != null)
       const hasMissing = items.some(item => item.creditMissingRequests != null)
       return {
-        ...day,
-        tokens,
-        requests,
-        credit: knownValues.length ? knownValues.reduce((sum, value) => sum + value, 0) : null,
+        date: day.date,
+        ...u,
+        tokens: u.totalTokens ?? 0,
+        requests: u.requests ?? 0,
+        credit: u.credit !== undefined
+          ? u.credit
+          : (knownValues.length ? knownValues.reduce((sum, value) => sum + value, 0) : null),
         creditKnownRequests: hasKnown
           ? items.reduce((sum, item) => sum + (Number(item.creditKnownRequests) || 0), 0) : undefined,
         creditMissingRequests: hasMissing

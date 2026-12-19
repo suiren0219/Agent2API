@@ -63,6 +63,14 @@ pub struct CreditAccum {
 }
 
 impl CreditAccum {
+    /// 构造经边界清洗的积分累计（过滤 NaN/无穷大/负数，避免损坏行污染整个区间合计）。
+    pub(super) fn sanitized(sum: f64, known: i64) -> Self {
+        Self {
+            sum: if sum.is_finite() && sum >= 0.0 { sum } else { 0.0 },
+            known: known.max(0),
+        }
+    }
+
     /// 从一条请求的读数构造（`None` = 这条请求没有可读积分）。
     pub(super) fn from_option(credit: Option<f64>) -> Self {
         match credit.filter(|value| value.is_finite() && *value >= 0.0) {
@@ -77,10 +85,18 @@ impl CreditAccum {
         self.merge(&item);
     }
 
-    /// 合并另一份累计（同一维度内的多条请求 / 多天聚合）。
+    /// 合并另一份累计（同一维度内的多条请求 / 多天聚合），对非法浮点与计数溢出做防御。
     pub(super) fn merge(&mut self, other: &Self) {
-        self.sum += other.sum;
-        self.known += other.known;
+        if !self.sum.is_finite() || self.sum < 0.0 {
+            self.sum = 0.0;
+        }
+        if other.sum.is_finite() && other.sum >= 0.0 {
+            let next = self.sum + other.sum;
+            if next.is_finite() {
+                self.sum = next;
+            }
+        }
+        self.known = self.known.max(0).saturating_add(other.known.max(0));
     }
 
     /// 从总量里减去一组已覆盖的累计，得到「残存历史」的余量。
@@ -97,7 +113,7 @@ impl CreditAccum {
         };
         Self {
             sum,
-            known: (self.known - covered.known).max(0),
+            known: self.known.max(0).saturating_sub(covered.known.max(0)),
         }
     }
 

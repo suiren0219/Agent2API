@@ -30,3 +30,12 @@ desktop-tauri/src-tauri/*
 !desktop-tauri/src-tauri/server
 desktop-tauri/package.json
 desktop-tauri/package-lock.json
+desktop-tauri/ui-islands
+desktop-tauri/ui-kit
+desktop-tauri/ui-shared
+desktop-tauri/mobile
+desktop-tauri/i18n
+monitor
+scripts
+packaging
+build

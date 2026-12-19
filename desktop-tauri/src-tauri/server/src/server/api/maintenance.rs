@@ -165,6 +165,16 @@ pub async fn entry(State(state): State<ServerState>, request: axum::extract::Req
                         item_id.as_deref(),
                     ));
                 }
+                if previous.run.task_id == ai_dispatch_optimizer::TASK_ID {
+                    if previous.run.status == "running" {
+                        return error_response(400, "该次维护尚未结束");
+                    }
+                    return execution_response(ai_dispatch_optimizer::run_full_task(
+                        state.store().clone(),
+                        state.upstream().clone(),
+                        true,
+                    ));
+                }
             }
             execution_response(maintenance::retry(
                 state.store().clone(),

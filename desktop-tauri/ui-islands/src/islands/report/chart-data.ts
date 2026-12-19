@@ -130,7 +130,7 @@ export function dailyTrendData(
         name: names.get(id) || dimensionLabel(item, dimension),
         value: metricValue(item, metric),
         requests: Number(item.requests) || 0,
-        tokens: Number(item.tokens) || 0,
+        tokens: Number(item.totalTokens ?? item.tokens) || 0,
         fill: colors.get(id) || TIP_DOT_FALLBACK,
         coverage: coverageOf(item),
       }
@@ -218,8 +218,8 @@ export function compareData(
   }).filter(row => metric === 'credit' || (row.value ?? 0) > 0)
 
   const total = rows.reduce((sum, row) => sum + (row.value ?? 0), 0)
-  const isUnknown = (row: { value: number | null; coverage: CoverageState }) =>
-    metric === 'credit' && (row.coverage.unknown || row.value == null)
+  const isUnknown = (row: { value: number | null }) =>
+    metric === 'credit' && row.value == null
   const ordered = [...rows].sort((left, right) => {
     if (isUnknown(left) !== isUnknown(right)) return isUnknown(left) ? 1 : -1
     const diff = (right.value ?? 0) - (left.value ?? 0)
@@ -227,7 +227,7 @@ export function compareData(
   })
 
   return ordered.map(row => {
-    const unknown = metric === 'credit' && (row.coverage.unknown || row.value == null)
+    const unknown = metric === 'credit' && row.value == null
     const full = row.id && row.id !== row.name && !row.id.startsWith('__unknown_')
       ? t('{name}（{id}）', { name: row.name, id: row.id })
       : row.name

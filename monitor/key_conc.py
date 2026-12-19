@@ -4,14 +4,14 @@
 key_conc.py — Agent2API 网关「每个 API key 的实时并发」只读监控 (终端面板)
 
 三个只读信号源, 不写库、不改网关/nginx 行为、不读取请求正文:
-  1. SQLite requests 表 (URI mode=ro 只读, WAL):
-     - 在途并发   = status=0 且开始时间距今 < --stale 秒的行 (已开始、尚未完成统计)
-     - 疑似残留   = status=0 但更老的行 (疑似断联/异常残留, 网关清理器 1h 兜底)
-     - 峰值并发   = 区间重叠法: 已完成请求按 [ts, ts+duration_ms]、在途按 [ts, now] 扫描重叠
-     - 趋势曲线   = 最近 recent 秒逐秒并发(由同一组区间重建) → sparkline
-     - Little估计 = 完成速率 × 平均耗时 (稳态近似, 与在途互相印证)
-  2. nginx access 日志 (tail): 独立第二信号 (网关统计故障时仍可用) + 499 客户端断联可见
-  3. ss TCP 连接: 客户端(443)与网关(3065)连接总量; HTTP/2 多路复用下连接数 != 并发数, 仅参考
+  1. SQLite requests 表 (URI mode=ro + PRAGMA query_only=ON + 单读事务快照):
+     - 在途并发   = status=0 且 is_test=0 且开始时间距今 <= --stale 秒的行
+     - 疑似残留   = status=0 且 is_test=0 但更老的行 (网关清理器 1h 兜底)
+     - 峰值并发   = 区间重叠扫描线: 已完成 [ts, ts+duration_ms]、在途 [ts, now]
+     - 趋势曲线   = 最近 recent 秒各时间桶真实最大并发重叠 → sparkline
+     - Little估计 = 完成速率(按完成时刻落入 recent 窗口) × 平均耗时
+  2. nginx access 日志 (tail): 独立第二信号 (DB 异常时仍独立工作) + 499/5xx 统计
+  3. ss TCP 连接: 客户端侧(默认 443)与网关监听侧(默认 3065)已建立连接数
 
 用法:
   python3 key_conc.py                 # 单次快照
@@ -22,16 +22,20 @@ key_conc.py — Agent2API 网关「每个 API key 的实时并发」只读监控
 """
 
 import argparse
+import math
 import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime
+from pathlib import Path
 
 try:
     import termios
@@ -44,19 +48,35 @@ DB_DEFAULT = "/root/agent2api/data/agent2api.db"
 NGINX_LOGS = ["/www/wwwlogs/wbapi.log", "/www/wwwlogs/traeapi.log"]
 LIMIT_COMPLETED = 20000   # 窗口查询行数上限, 防止异常大窗口拖垮机器
 LIMIT_RUNNING = 5000
+MAX_KEY_COL_WIDTH = 24
 NGINX_RE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+)')
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
 
-# ---------- 显示宽度 (CJK 按 2 列; 忽略 ANSI 转义) ----------
+# ---------- 显示宽度与终端安全过滤 ----------
 
 def _vis(s: str) -> str:
     return _ANSI_RE.sub("", s)
 
 
+def sanitize_label(s) -> str:
+    """移除任意 ANSI/OSC 转义与控制字符, 防止数据库内容注入终端序列或破坏边框。"""
+    if not s:
+        return "(未知)"
+    cleaned = _CTRL_RE.sub("", _ANSI_RE.sub("", str(s))).strip()
+    return cleaned or "(未知)"
+
+
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def dw(s: str) -> int:
-    return sum(2 if ord(ch) > 0x2E7F else 1 for ch in _vis(s))
+    return sum(_char_width(ch) for ch in _vis(s))
 
 
 def pad(s: str, width: int, align: str = "l") -> str:
@@ -65,11 +85,16 @@ def pad(s: str, width: int, align: str = "l") -> str:
 
 
 def clip(s: str, width: int) -> str:
-    if dw(s) <= width:
-        return s
+    plain = _vis(s)
+    if width <= 0:
+        return ""
+    if dw(plain) <= width:
+        return plain
+    if width == 1:
+        return "…"
     out, w = [], 0
-    for ch in s:
-        cw = 2 if ord(ch) > 0x2E7F else 1
+    for ch in plain:
+        cw = _char_width(ch)
         if w + cw > width - 1:
             break
         out.append(ch)
@@ -88,24 +113,42 @@ def fmt_dur(ms) -> str:
     return f"{s:.2f}s"
 
 
+def _sqlite_ro_uri(db_path: str) -> str:
+    """对路径进行严格 file:// URI 编码后再拼 ?mode=ro, 防止 ?/# 注入绕过只读模式。"""
+    resolved = Path(db_path).expanduser().resolve(strict=False)
+    return f"{resolved.as_uri()}?mode=ro"
+
+
 # ---------- 数据采集 ----------
 
-def collect_db(args):
-    now_ms = int(time.time() * 1000)
+def collect_db(args, now_ms=None):
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
     ws = now_ms - int(args.window * 1000)
     rs = now_ms - int(args.recent * 1000)
+    # 向前多回看一个 stale 窗口, 避免在窗口前启动但持续到窗口内完成的长推理请求被漏统
+    lookback_ws = ws - int(args.stale * 1000)
 
-    con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=2.0)
+    con = sqlite3.connect(_sqlite_ro_uri(args.db), uri=True, timeout=2.0, isolation_level=None)
     try:
         cur = con.cursor()
-        # 已完成请求 (窗口内开始); 走 idx_requests_ts 索引, 参数绑定
-        completed = cur.execute(
-            "SELECT ts, duration_ms, status, api_key_name, is_test FROM requests "
-            "WHERE ts >= ? AND status <> 0 LIMIT ?", (ws, LIMIT_COMPLETED)).fetchall()
-        # 在途/残留 (status=0); 走部分索引 idx_requests_status
-        running = cur.execute(
-            "SELECT ts, api_key_name FROM requests WHERE status = 0 LIMIT ?",
-            (LIMIT_RUNNING,)).fetchall()
+        cur.execute("PRAGMA query_only = ON")
+        cur.execute("BEGIN")
+        try:
+            completed = cur.execute(
+                "SELECT ts, duration_ms, status, api_key_name FROM requests "
+                "WHERE ts >= ? AND status <> 0 AND is_test = 0 "
+                "ORDER BY ts DESC LIMIT ?",
+                (lookback_ws, LIMIT_COMPLETED),
+            ).fetchall()
+            running = cur.execute(
+                "SELECT ts, api_key_name FROM requests "
+                "WHERE status = 0 AND is_test = 0 "
+                "ORDER BY ts DESC LIMIT ?",
+                (LIMIT_RUNNING,),
+            ).fetchall()
+        finally:
+            cur.execute("ROLLBACK")
     finally:
         con.close()
 
@@ -114,30 +157,34 @@ def collect_db(args):
         "inflight": 0, "stale": 0, "oldest_stale_ms": 0,
         "intervals": [], "err": Counter(),
     })
-    truncated = len(completed) >= LIMIT_COMPLETED
+    truncated = len(completed) >= LIMIT_COMPLETED or len(running) >= LIMIT_RUNNING
     all_intervals = []
 
-    for ts, dur, status, name, is_test in completed:
-        if is_test:
+    for ts, dur, status, name in completed:
+        d = dur if dur and dur > 0 else 0
+        start = min(ts, now_ms)
+        end = min(start + d, now_ms)
+        if end < ws:
             continue
-        k = keys[name or "(未知)"]
+        k = keys[sanitize_label(name)]
         k["done_w"] += 1
-        if ts >= rs:
+        # 按完成时刻统计 recent 窗口速率与均耗时, 不漏掉耗时超过 --recent 的长推理/流式请求
+        if end >= rs:
             k["done_r"] += 1
-            d = dur if dur and dur > 0 else 0
             k["dur_sum"] += d
             k["dur_n"] += 1
         if not (200 <= status < 300):
             k["err"][status] += 1
-        end = ts + (dur if dur and dur > 0 else 0)
-        k["intervals"].append((ts, min(end, now_ms)))
+        k["intervals"].append((start, max(end, start + 1)))
 
+    stale_ms = int(args.stale * 1000)
     for ts, name in running:
-        k = keys[name or "(未知)"]
-        age_ms = now_ms - ts
-        if age_ms <= args.stale * 1000:
+        k = keys[sanitize_label(name)]
+        age_ms = max(0, now_ms - ts)
+        if age_ms <= stale_ms:
             k["inflight"] += 1
-            k["intervals"].append((ts, now_ms))  # 在途请求: 区间延伸到当前时刻
+            start = min(ts, now_ms)
+            k["intervals"].append((start, max(now_ms, start + 1)))
         else:
             k["stale"] += 1
             k["oldest_stale_ms"] = max(k["oldest_stale_ms"], age_ms)
@@ -145,16 +192,22 @@ def collect_db(args):
     for k in keys.values():
         all_intervals.extend(k["intervals"])
 
-    ws_ms = now_ms - int(args.window * 1000)
     return {
-        "now_ms": now_ms, "ws_ms": ws_ms, "keys": dict(keys),
+        "now_ms": now_ms, "ws_ms": ws, "keys": dict(keys),
         "truncated": truncated, "global_intervals": all_intervals,
+        "error": None,
     }
 
 
-def collect_nginx(logs, recent_s, window_s):
-    """独立第二信号: /v1 路径的完成速率 + 499 断联 + 5xx。日志缺失时降级。"""
-    now = time.time()
+def _is_v1_path(req_path: str) -> bool:
+    base = req_path.split("?", 1)[0]
+    return base == "/v1" or base.startswith("/v1/")
+
+
+def collect_nginx(logs, recent_s, window_s, now=None):
+    """独立第二信号: /v1 路径的完成速率 + 499 断联 + 5xx。日志缺失或无权限时降级并上报提示。"""
+    if now is None:
+        now = time.time()
     done_r = 0
     e499 = 0
     e5xx = 0
@@ -166,8 +219,13 @@ def collect_nginx(logs, recent_s, window_s):
             notes.append(f"{base}:缺失")
             continue
         try:
-            r = subprocess.run(["tail", "-n", "1500", path],
-                               capture_output=True, text=True, timeout=5)
+            r = subprocess.run(
+                ["tail", "-n", "1500", "--", path],
+                capture_output=True, text=True, errors="replace", timeout=5,
+            )
+            if r.returncode != 0:
+                notes.append(f"{base}:读取失败(rc={r.returncode})")
+                continue
         except Exception:
             notes.append(f"{base}:读取失败")
             continue
@@ -176,7 +234,7 @@ def collect_nginx(logs, recent_s, window_s):
             if not m:
                 continue
             req_path, status = m.group(4), int(m.group(5))
-            if not req_path.startswith("/v1"):
+            if not _is_v1_path(req_path):
                 continue
             if 300 <= status < 400:
                 continue  # 跳过重定向噪音
@@ -185,50 +243,59 @@ def collect_nginx(logs, recent_s, window_s):
             except ValueError:
                 continue
             seen += 1
-            if now - t <= recent_s:
+            age = now - t
+            if 0 <= age <= recent_s:
                 done_r += 1
-            if status == 499 and now - t <= window_s:
+            if status == 499 and 0 <= age <= window_s:
                 e499 += 1
-            if 500 <= status < 600 and now - t <= window_s:
+            if 500 <= status < 600 and 0 <= age <= window_s:
                 e5xx += 1
-    return {"enabled": True, "done_r": done_r, "e499": e499, "e5xx": e5xx,
-            "seen": seen, "notes": notes}
+    return {
+        "enabled": True, "done_r": done_r, "e499": e499, "e5xx": e5xx,
+        "seen": seen, "notes": notes,
+    }
 
 
-def collect_tcp():
-    """TCP 连接总量: 客户端侧(443) + 网关侧(3065)。
-    注: requests.client_ip 目前全是 172.20.0.1 (nginx→容器网桥), 无法按 key 归属;
-    HTTP/2 多路复用下连接数 != 请求并发数, 仅作活跃度参考。"""
+def parse_ss_established(stdout: str, client_port: str = "443", gw_port: str = "3065"):
+    """解析 `ss -Htn state established` 输出（4 列: Recv-Q Send-Q Local Peer，兼容 5 列带 State）。"""
+    c_client = 0
+    c_gw = 0
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local, peer = parts[-2], parts[-1]
+        try:
+            _lip, lport = local.rsplit(":", 1)
+            _pip, _pport = peer.rsplit(":", 1)
+        except ValueError:
+            continue
+        if lport == client_port:
+            c_client += 1
+        # 仅统计本地监听侧 lport == gw_port, 避免 loopback/docker-proxy 双端重复计数
+        if lport == gw_port:
+            c_gw += 1
+    return {"c443": c_client, "gw": c_gw, "client_port": client_port, "gw_port": gw_port}
+
+
+def collect_tcp(client_port: str = "443", gw_port: str = "3065"):
+    """TCP 连接总量: 客户端侧(默认 443) + 网关监听侧(默认 3065)。"""
     try:
-        r = subprocess.run(["ss", "-Htn", "state", "established"],
-                           capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            ["ss", "-Htn", "state", "established"],
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
         if r.returncode != 0:
             return None
     except Exception:
         return None
-    c443 = 0
-    gw = 0
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        local, peer = parts[3], parts[4]
-        try:
-            _lip, lport = local.rsplit(":", 1)
-            _pip, pport = peer.rsplit(":", 1)
-        except ValueError:
-            continue
-        if lport == "443":
-            c443 += 1
-        if lport == "3065" or pport == "3065":
-            gw += 1
-    return {"c443": c443, "gw": gw}
+    return parse_ss_established(r.stdout, client_port=client_port, gw_port=gw_port)
 
 
-# ---------- 派生指标: 区间重叠峰值 + sparkline ----------
+# ---------- 派生指标: 区间重叠峰值 + 真实分桶并发 sparkline ----------
 
 def peak_conc(intervals, ws_ms, now_ms):
-    """窗口内重叠峰值: 已完成 [ts, ts+dur]、在途 [ts, now] 扫描线。"""
+    """窗口内重叠峰值: 已完成 [ts, ts+dur]、在途 [ts, now] 扫描线 (-1 优先于 +1 处理首尾相接)。"""
     events = []
     for s, e in intervals:
         s2, e2 = max(s, ws_ms), min(e, now_ms)
@@ -236,7 +303,7 @@ def peak_conc(intervals, ws_ms, now_ms):
             continue
         events.append((s2, 1))
         events.append((e2, -1))
-    events.sort()
+    events.sort(key=lambda x: (x[0], x[1]))
     cur = best = 0
     for _t, d in events:
         cur += d
@@ -245,28 +312,53 @@ def peak_conc(intervals, ws_ms, now_ms):
     return best
 
 
-def sparkline(intervals, now_ms, width, span_s):
-    """由同一组区间重建最近 span_s 秒逐秒并发, 返回 width 列 sparkline。"""
+def sparkline_values(intervals, now_ms, width, span_s):
+    """计算每个时间桶内的真实最大同时重叠并发数（串行不重叠请求不会叠加）。"""
     if width <= 0:
-        return ""
+        return []
     span_ms = max(1, int(span_s * 1000))
     t0 = now_ms - span_ms
-    diff = [0] * (width + 1)
+    events = []
     for s, e in intervals:
         s2, e2 = max(s, t0), min(e, now_ms)
         if e2 <= s2:
             continue
-        b0 = (s2 - t0) * width // span_ms
-        b1 = (e2 - t0) * width // span_ms
-        b0 = min(max(b0, 0), width - 1)
-        b1 = min(max(b1, 0), width - 1)
-        diff[b0] += 1
-        diff[b1 + 1] -= 1
-    vals, cur = [], 0
-    for i in range(width):
-        cur += diff[i]
-        vals.append(cur)
-    mx = max(vals) if vals else 0
+        events.append((s2, 1))
+        events.append((e2, -1))
+    if not events:
+        return [0] * width
+    events.sort(key=lambda x: (x[0], x[1]))
+
+    vals = [0] * width
+    cur = 0
+    idx = 0
+    n = len(events)
+    for b in range(width):
+        b_start = t0 + (b * span_ms) // width
+        b_end = t0 + ((b + 1) * span_ms) // width
+        # 处理所有在 b_start 及之前发生的事件 (得到桶起始时刻的并发值)
+        while idx < n and events[idx][0] <= b_start:
+            cur += events[idx][1]
+            idx += 1
+        bucket_max = cur
+        # 扫过桶内 (b_start, b_end) 的每一次状态变化
+        while idx < n and events[idx][0] < b_end:
+            t = events[idx][0]
+            while idx < n and events[idx][0] == t:
+                cur += events[idx][1]
+                idx += 1
+            if cur > bucket_max:
+                bucket_max = cur
+        vals[b] = bucket_max
+    return vals
+
+
+def sparkline(intervals, now_ms, width, span_s):
+    """由真实分桶并发最大值渲染 width 列 sparkline。"""
+    vals = sparkline_values(intervals, now_ms, width, span_s)
+    if not vals:
+        return ""
+    mx = max(vals)
     if mx <= 0:
         return "·" * width
     denom = max(mx, 2)
@@ -338,18 +430,19 @@ def render(snap, ng, tcp, args, use_color=True):
     shown = per[:MAX_KEYS]
     hidden_n = len(per) - len(shown)
 
-    data_rows = []   # [(cells, intervals)]
+    data_rows = []
     for name, k, dur_avg, est in shown:
         et, ec = err_txt(k["err"])
+        display_name = clip(sanitize_label(name), MAX_KEY_COL_WIDTH)
         cells = [
-            (name, "1;36" if k["inflight"] else "1"),
+            (display_name, "1;36" if k["inflight"] else "1"),
             (str(k["inflight"]), "1;32" if k["inflight"] else "2"),
             (str(k["stale"]), "1;31" if k["stale"] else "2"),
             (str(k["done_r"]), "1"),
             (fmt_dur(dur_avg), "0" if dur_avg is not None else "2"),
             (f"{est:.1f}", "0"),
             (str(peak_conc(k["intervals"], ws_ms, now_ms)), "1;36"),
-            ("", None),  # spark 占位
+            ("", None),
             (et, ec),
         ]
         data_rows.append([cells, k["intervals"]])
@@ -363,7 +456,7 @@ def render(snap, ng, tcp, args, use_color=True):
         ("-", "2"),
         (f"{tot_est:.1f}", "0"),
         (str(global_peak), "1;36"),
-        ("", None),  # spark 占位
+        ("", None),
         (tet, tec),
     ]
 
@@ -388,7 +481,6 @@ def render(snap, ng, tcp, args, use_color=True):
         for cells, iv in data_rows:
             cells[SPARK_I] = (sparkline(iv, now_ms, spark_w, args.recent), "36")
         total_cells[SPARK_I] = (sparkline(snap["global_intervals"], now_ms, spark_w, args.recent), "36")
-        all_rows = [c for c, _ in data_rows] + [total_cells]
     else:
         headers.pop(SPARK_I)
         aligns.pop(SPARK_I)
@@ -396,7 +488,6 @@ def render(snap, ng, tcp, args, use_color=True):
         for cells, _iv in data_rows:
             cells.pop(SPARK_I)
         total_cells.pop(SPARK_I)
-        all_rows = [c for c, _ in data_rows] + [total_cells]
 
     out = []
 
@@ -410,7 +501,7 @@ def render(snap, ng, tcp, args, use_color=True):
     if fill >= 0:
         out.append(pre + "─" * fill + suf)
     else:
-        out.append("╭─ " + pad(left, total_w - 6) + " ─╮")
+        out.append("╭─ " + pad(clip(left, total_w - 6), total_w - 6) + " ─╮")
 
     # ---- KPI 条 ----
     kp = [
@@ -420,13 +511,16 @@ def render(snap, ng, tcp, args, use_color=True):
         S("2", "Little") + " " + S("1", f"{tot_est:.1f}"),
     ]
     if ng["enabled"]:
-        kp.append(S("2", f"499断联/{int(args.window)}s") + " " +
+        kp.append(S("2", f"ng/{int(args.recent)}s") + " " + S("1", str(ng["done_r"])))
+        kp.append(S("2", f"499/{int(args.window)}s") + " " +
                   S("1;33" if ng["e499"] else "2", str(ng["e499"])))
         kp.append(S("2", "5xx") + " " + S("1;31" if ng["e5xx"] else "2", str(ng["e5xx"])))
     else:
         kp.append(S("2", "nginx off"))
     if tcp:
-        kp.append(S("2", "TCP") + " " + S("2", f"443:{tcp['c443']} 3065:{tcp['gw']}"))
+        cp = tcp.get("client_port", "443")
+        gp = tcp.get("gw_port", "3065")
+        kp.append(S("2", "TCP") + " " + S("2", f"{cp}:{tcp['c443']} {gp}:{tcp['gw']}"))
     while len(kp) > 1 and dw(" │ ".join(kp)) > inner_w:
         kp.pop()
     out.append(frame(" │ ".join(kp)))
@@ -444,7 +538,9 @@ def render(snap, ng, tcp, args, use_color=True):
             parts.append(pad(s, widths[i], aligns[i]))
         return frame("  ".join(parts).rstrip())
 
-    if data_rows:
+    if snap.get("error"):
+        out.append(frame(S("1;31", clip(f"DB 采集异常（已降级展示 nginx/TCP）: {snap['error']}", inner_w))))
+    elif data_rows:
         for cells, _iv in data_rows:
             out.append(fmt_row(cells))
     else:
@@ -461,17 +557,31 @@ def render(snap, ng, tcp, args, use_color=True):
             f"⚠ 疑似残留最老 {m:.0f}min (超 --stale {int(args.stale)}s 阈值, 网关清理器 1h 兜底)", inner_w))))
     if snap["truncated"]:
         out.append(frame(S("1;31", clip(
-            f"警告: 窗口行数达到上限 {LIMIT_COMPLETED}, 统计已截断, 请调小 --window", inner_w))))
+            f"警告: 窗口行数达到上限 ({LIMIT_COMPLETED}/{LIMIT_RUNNING}), 统计已截断, 请调小 --window", inner_w))))
     if ng["enabled"] and ng.get("notes"):
         out.append(frame(S("33", clip("nginx: " + " ".join(ng["notes"]), inner_w))))
 
     legend1 = ("在途=status=0新鲜行 · 残留=疑似断联 · 峰值=区间重叠法 · "
-               "Little=速率×均耗时 · 趋势=逐秒并发")
-    legend2 = "只读: SQLite mode=ro · nginx tail · ss · 仅聚合计数 / 不读正文 / 不写库 / 不改网关"
+               "Little=完成速率×均耗时 · 趋势=分桶最大并发")
+    legend2 = "只读: SQLite mode=ro(query_only) · nginx tail · ss · 仅聚合计数 / 不读正文 / 不写库"
     out.append(frame(S("2", clip(legend1, inner_w))))
     out.append(frame(S("2", clip(legend2, inner_w))))
     out.append("╰" + "─" * (total_w - 2) + "╯")
     return "\n".join(out) + "\n"
+
+
+def _validate_args(ap: argparse.ArgumentParser, args):
+    for name, val, allow_zero in (
+        ("--window", args.window, False),
+        ("--recent", args.recent, False),
+        ("--stale", args.stale, True),
+    ):
+        if not math.isfinite(val) or (val < 0 if allow_zero else val <= 0):
+            ap.error(f"{name} 必须为有限{'非负' if allow_zero else '正'}数")
+    if args.watch is not None and (not math.isfinite(args.watch) or args.watch <= 0):
+        ap.error("--watch 必须为有限正数")
+    if args.recent > args.window:
+        args.recent = args.window
 
 
 # ---------- 主流程 ----------
@@ -484,17 +594,37 @@ def main():
     ap.add_argument("--stale", type=float, default=600, help="status=0 行超过该秒数视为疑似残留 (默认600)")
     ap.add_argument("--watch", type=float, nargs="?", const=3.0, default=None,
                     help="面板模式持续刷新, 可选间隔秒 (默认3); 按 q 退出")
+    ap.add_argument("--nginx-log", action="append", default=None,
+                    help="nginx access 日志路径（可重复指定）")
+    ap.add_argument("--client-port", default="443", help="TCP 统计客户端监听端口 (默认443)")
+    ap.add_argument("--gw-port", default="3065", help="TCP 统计网关监听端口 (默认3065)")
     ap.add_argument("--no-nginx", action="store_true", help="不读 nginx 日志")
     ap.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
     args = ap.parse_args()
-    if args.recent > args.window:
-        args.recent = args.window
+    _validate_args(ap, args)
 
+    nginx_logs = [] if args.no_nginx else (args.nginx_log if args.nginx_log else NGINX_LOGS)
     tty_out = sys.stdout.isatty()
     use_color = (not args.no_color) and tty_out and not os.environ.get("NO_COLOR")
     watch = args.watch is not None
     interactive = watch and sys.stdin.isatty()
     old_term = None
+    stop_flag = False
+    resize_flag = False
+
+    def _on_stop(_sig, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    def _on_resize(_sig, _frame):
+        nonlocal resize_flag
+        resize_flag = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _on_stop)
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, _on_resize)
 
     def setup_input():
         nonlocal old_term
@@ -518,36 +648,53 @@ def main():
             sys.stdout.write("\x1b[?1049h\x1b[?25l")  # 备用屏 + 隐藏光标
             sys.stdout.flush()
             setup_input()
-        while True:
-            err = None
+        while not stop_flag:
+            resize_flag = False
+            now_ms = int(time.time() * 1000)
+            db_failed = False
             try:
-                snap = collect_db(args)
-                ng = collect_nginx([] if args.no_nginx else NGINX_LOGS, args.recent, args.window)
+                snap = collect_db(args, now_ms=now_ms)
+            except Exception as e:
+                db_failed = True
+                snap = {
+                    "now_ms": now_ms,
+                    "ws_ms": now_ms - int(args.window * 1000),
+                    "keys": {},
+                    "truncated": False,
+                    "global_intervals": [],
+                    "error": f"{type(e).__name__}: {e}",
+                }
+
+            try:
+                ng = collect_nginx(nginx_logs, args.recent, args.window)
                 ng["enabled"] = not args.no_nginx
-                tcp = collect_tcp()
-                out = render(snap, ng, tcp, args, use_color=use_color)
-            except Exception as e:  # 单轮失败不退出 watch
-                out, err = None, f"{type(e).__name__}: {e}"
+            except Exception as e:
+                ng = {"enabled": not args.no_nginx, "done_r": 0, "e499": 0, "e5xx": 0,
+                      "seen": 0, "notes": [f"异常:{type(e).__name__}"]}
+
+            try:
+                tcp = collect_tcp(client_port=args.client_port, gw_port=args.gw_port)
+            except Exception:
+                tcp = None
+
+            out = render(snap, ng, tcp, args, use_color=use_color)
 
             if watch and tty_out:
-                lines = out.splitlines() if out else [f"[采集失败] {err}"]
+                lines = out.splitlines()
                 frame_txt = "\x1b[H" + "\n".join(l + "\x1b[K" for l in lines) + "\x1b[J"
                 sys.stdout.write(frame_txt)
             else:
-                if err:
-                    print(f"[采集失败] {err}")
-                    if not watch:
-                        sys.exit(1)
-                else:
-                    print(out, end="")
+                print(out, end="")
+                if db_failed and not watch:
+                    sys.stdout.flush()
+                    sys.exit(1)
             sys.stdout.flush()
             if not watch:
                 break
 
-            deadline = time.time() + max(0.5, args.watch)
-            quit_now = False
-            while time.time() < deadline:
-                remain = max(0.0, deadline - time.time())
+            deadline = time.monotonic() + max(0.5, args.watch)
+            while not stop_flag and not resize_flag and time.monotonic() < deadline:
+                remain = max(0.0, deadline - time.monotonic())
                 if interactive:
                     try:
                         r, _, _ = select.select([sys.stdin], [], [], min(0.1, remain))
@@ -555,13 +702,13 @@ def main():
                         r = []
                     if r:
                         ch = sys.stdin.read(1)
-                        if ch in ("q", "Q"):
-                            quit_now = True
+                        if not ch:
+                            interactive = False  # EOF: 防止 100% CPU 空转
+                        elif ch in ("q", "Q"):
+                            stop_flag = True
                             break
                 else:
                     time.sleep(min(0.1, remain))
-            if quit_now:
-                break
     except KeyboardInterrupt:
         pass
     finally:

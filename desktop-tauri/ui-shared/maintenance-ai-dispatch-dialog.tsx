@@ -54,28 +54,43 @@ export function MaintenanceAiDispatchDialog({
   const [models, setModels] = React.useState<AiDispatchModelGroup[]>([])
   const [draft, setDraft] = React.useState<AiDispatchConfig | null>(null)
   const [lastPlan, setLastPlan] = React.useState<AiDispatchPlan | null>(null)
+  const mountedRef = React.useRef(true)
 
-  const loadConfig = React.useCallback(async () => {
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const loadConfig = React.useCallback(async (options?: { preserveDraft?: boolean }): Promise<boolean> => {
     if (!api.getAiDispatchConfig) {
-      setError(t('当前网关不支持 AI 调度优化配置，请先更新网关'))
-      setLoading(false)
-      return
+      if (mountedRef.current) {
+        setError(t('当前网关不支持 AI 调度优化配置，请先更新网关'))
+        setLoading(false)
+      }
+      return false
     }
     try {
       const data = await api.getAiDispatchConfig()
+      if (!mountedRef.current) return false
       setModels(data.models || [])
-      setDraft({
+      const serverDraft: AiDispatchConfig = {
         ...data.config,
         runTime: data.config.runTime || '08:30',
         customPrompt: data.config.customPrompt || DEFAULT_PROMPT,
-      })
+      }
+      setDraft(prev => (options?.preserveDraft && prev ? prev : serverDraft))
       setLastPlan(data.lastPlan ?? null)
-      setRunning(Boolean(data.running))
+      const isRunning = Boolean(data.running)
+      setRunning(isRunning)
       setError('')
+      return isRunning
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+      return false
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [api])
 
@@ -113,12 +128,13 @@ export function MaintenanceAiDispatchDialog({
         runTime: draft.runTime || '08:30',
         customPrompt: draft.customPrompt.trim() || DEFAULT_PROMPT,
       })
+      if (!mountedRef.current) return
       onSaved(t('AI 调度优化配置已保存'))
       onClose()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (mountedRef.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setSaving(false)
+      if (mountedRef.current) setSaving(false)
     }
   }
 
@@ -128,12 +144,13 @@ export function MaintenanceAiDispatchDialog({
     setError('')
     try {
       const result = await api.applyAiDispatchPlan()
+      if (!mountedRef.current) return
       setLastPlan(result.plan)
       onSaved(t('已将 AI 推荐顺位应用到全局调度队列'))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (mountedRef.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setApplying(false)
+      if (mountedRef.current) setApplying(false)
     }
   }
 
@@ -143,11 +160,13 @@ export function MaintenanceAiDispatchDialog({
     setError('')
     try {
       await onRunNow()
-      await loadConfig()
+      const stillRunning = await loadConfig({ preserveDraft: true })
+      if (mountedRef.current && !stillRunning) setRunning(false)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setRunning(false)
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+        setRunning(false)
+      }
     }
   }
 

@@ -27,7 +27,7 @@ use super::report::{
     push_account_accum, push_model_accum, push_provider_accum, range_bounds, range_totals, streak,
     SummaryRow,
 };
-use super::{daily, sql};
+use super::{credit_backfill, daily, sql};
 use super::legacy;
 
 /// 模型用量口径订正的完成标记键（`kv` 表）。
@@ -155,10 +155,11 @@ pub(super) fn write_day_reprice(
     }
     if let Some(day_entry) = rebuilt {
         let mut day_entry = day_entry.clone();
-        // 积分是持久历史：重算只看到剩余明细，不能覆盖掉更完整的已有读数。
+        // 积分是持久历史：重算只看到剩余明细，必须同时保留日总计与全部 6 个维度（含子组）里更完整的已有读数。
         if let Some(existing) = daily::select_daily_row(&tx, &day_entry.date)? {
-            if existing.credit.known > day_entry.credit.known {
-                day_entry.credit = existing.credit;
+            let keep_existing_version = existing.credit.known > day_entry.credit.known;
+            credit_backfill::fill_day_credit(&mut day_entry, &existing);
+            if keep_existing_version {
                 day_entry.credit_stats_version = existing.credit_stats_version;
             }
         }
@@ -190,7 +191,9 @@ pub(super) fn remap_model_days(conn: &mut rusqlite::Connection) -> rusqlite::Res
     // 明细有 2 万行的容量闸，全扫代价可忽略。
     let mut days: BTreeSet<NaiveDate> = BTreeSet::new();
     {
-        let mut stmt = tx.prepare("SELECT DISTINCT ts FROM requests")?;
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT ts FROM requests WHERE is_test = 0 AND status <> 0 AND stats_cleared = 0",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let ts: i64 = row.get(0)?;
@@ -204,7 +207,7 @@ pub(super) fn remap_model_days(conn: &mut rusqlite::Connection) -> rusqlite::Res
         // 开区间上界减 1 毫秒：与 rebuild_day 的取法一致（见那里的边界说明）
         let end = local_midnight_ms(day + ChronoDuration::days(1)).saturating_sub(1);
         let detail_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM requests WHERE ts >= ?1 AND ts <= ?2",
+            "SELECT COUNT(*) FROM requests WHERE ts >= ?1 AND ts <= ?2 AND is_test = 0 AND status <> 0 AND stats_cleared = 0",
             rusqlite::params![start, end],
             |row| row.get(0),
         )?;
@@ -271,14 +274,13 @@ pub(super) fn rebuild_day(conn: &rusqlite::Connection, day: NaiveDate) -> rusqli
     for item in &entries {
         fold_into_daily(&mut rebuilt, item);
     }
-    // 积分守恒：明细覆盖不足时保留原 credit 与回填版本；覆盖足够时取 known 更全的一份。
+    // 积分守恒：明细覆盖不足时保留原日总计与全部 6 维（含子组）积分及回填版本；覆盖足够时逐维取 known 更全的一份。
     if let Some(existing) = existing {
         let terminal = entries.iter().filter(|item| item.status != 0).count() as i64;
-        if terminal < existing.requests {
-            rebuilt.credit = existing.credit;
-            rebuilt.credit_stats_version = existing.credit_stats_version;
-        } else if existing.credit.known > rebuilt.credit.known {
-            rebuilt.credit = existing.credit;
+        let keep_existing_version =
+            terminal < existing.requests || existing.credit.known > rebuilt.credit.known;
+        credit_backfill::fill_day_credit(&mut rebuilt, &existing);
+        if keep_existing_version {
             rebuilt.credit_stats_version = existing.credit_stats_version;
         }
     }

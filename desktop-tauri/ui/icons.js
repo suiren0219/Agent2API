@@ -247,9 +247,11 @@
    * @param {number} size 边长（px），默认 16
    */
   function icon(name, size = 16) {
+    if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(ICONS, name)) return '';
     const path = ICONS[name];
     if (!path) return '';
-    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true" focusable="false">${path}</svg>`;
+    const px = Number.isFinite(Number(size)) && Number(size) > 0 ? Math.round(Number(size)) : 16;
+    return `<svg viewBox="0 0 24 24" width="${px}" height="${px}" fill="currentColor" aria-hidden="true" focusable="false">${path}</svg>`;
   }
 
   window.wbIcons = { icon, names: Object.keys(ICONS) };

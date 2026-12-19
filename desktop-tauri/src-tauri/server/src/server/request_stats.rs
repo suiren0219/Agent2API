@@ -185,7 +185,7 @@ fn enrich_source_api_keys(sources: &mut Value) {
 }
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use chrono::NaiveDate;
@@ -317,9 +317,9 @@ pub struct RequestStats {
     origin_daily_cache: origin_daily_cache::OriginDailyCache,
     /// 本进程内已写入 `requests` 表的在途请求 ID（仅用于在关闭明细记录的瞬间，让已开始的在途行仍能正常收尾）。
     logged_running: Mutex<std::collections::HashSet<String>>,
-    /// 积分初始化闸门：首个写 / 读发生前，必须完成「来源维度回填 + 积分回填」。
-    /// `true` = 已完成；库不可用时保持 false（下次调用再试）。
-    credit_ready: Mutex<bool>,
+    /// 积分初始化闸门：快路径无锁原子读；逐日回填期间由独立 `backfill_gate` 串行化，不跨日持 `inner` 锁。
+    credit_ready: AtomicBool,
+    backfill_gate: Mutex<()>,
 }
 
 impl RequestStats {
@@ -364,7 +364,8 @@ impl RequestStats {
             filters_cache: filters_cache::FilterOptionsCache::new(),
             origin_daily_cache: origin_daily_cache::OriginDailyCache::default(),
             logged_running: Mutex::new(std::collections::HashSet::new()),
-            credit_ready: Mutex::new(false),
+            credit_ready: AtomicBool::new(false),
+            backfill_gate: Mutex::new(()),
         }
     }
 
@@ -378,61 +379,50 @@ impl RequestStats {
         }
     }
 
-    /// 首次写 / 读前的积分初始化：来源维度回填 → 积分回填，同一事务。
+    /// 首次读 / 清理前的按日分片回填：来源维度回填 → 积分回填（每日独立短事务，不长时间持全局 DB 锁）。
     ///
-    /// 失败（库不可用 / SQL 错误）时保持未完成：下一次调用重试。成功后只跑
-    /// 一次；回填自身的版本闸门保证重复调用也是空操作。
+    /// 快路径仅做一次无锁原子读；失败（库不可用 / SQL 错误）时保持未完成以便重试。
     fn ensure_credit_ready(&self) {
-        if self.db.is_none() {
+        if self.db.is_none() || self.credit_ready.load(Ordering::Acquire) {
             return;
         }
-        // 先在短临界区里判一次（已完成就完全不碰数据库锁）
-        {
-            let ready = match self.credit_ready.lock() {
-                Ok(guard) => *guard,
-                Err(poisoned) => *poisoned.into_inner(),
-            };
-            if ready {
-                return;
-            }
+        let _gate = match self.backfill_gate.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.credit_ready.load(Ordering::Acquire) {
+            return;
         }
-        let guard = self.guard();
-        // 拿到调用序列锁后再判一次：并发进来的两个线程只有一个会真的回填。
-        {
-            let ready = match self.credit_ready.lock() {
-                Ok(guard) => *guard,
-                Err(poisoned) => *poisoned.into_inner(),
-            };
-            if ready {
-                return;
-            }
-        }
-        let outcome = self.with_conn_mut(&guard, |conn| {
-            let tx = conn.transaction()?;
-            source_backfill::backfill_sources(&tx)?;
-            credit_backfill::backfill_credit(&tx)?;
-            tx.commit()
-        });
-        if outcome.is_some() {
-            let mut ready = match self.credit_ready.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *ready = true;
+        let src_ok = self.run_source_backfill_chunked();
+        let credit_ok = self.run_credit_backfill_chunked();
+        if src_ok && credit_ok {
+            self.credit_ready.store(true, Ordering::Release);
         }
     }
 
-    /// 显式补一次积分字段（升级导入旧聚合行之后调用）。
+    /// 按日分片显式回填历史积分维度（启动后台任务或升级导入旧聚合行后调用）。
     ///
-    /// 与 [`RequestStats::ensure_credit_ready`] 的区别：本方法**只做积分回填**、
-    /// 不做来源维度。版本闸门让它幂等；不置 `credit_ready`。
+    /// 版本闸门保证幂等；完成后若来源维度也已就绪，同步置位 `credit_ready` 免去重复扫描。
     pub fn backfill_credit_dimensions(&self) {
-        let guard = self.guard();
-        let _ = self.with_conn_mut(&guard, |conn| {
-            let tx = conn.transaction()?;
-            credit_backfill::backfill_credit(&tx)?;
-            tx.commit()
-        });
+        if self.db.is_none() {
+            return;
+        }
+        let _gate = match self.backfill_gate.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.run_credit_backfill_chunked() {
+            let sources_clean = {
+                let guard = self.guard();
+                self.with_conn(&guard, |conn| {
+                    Ok(!source_backfill::has_pending_source_backfill(conn)?)
+                })
+                .unwrap_or(false)
+            };
+            if sources_clean {
+                self.credit_ready.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// 这一次记账要不要顺带做保留期 / 容量裁剪。

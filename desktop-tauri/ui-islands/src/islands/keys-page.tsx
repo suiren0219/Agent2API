@@ -314,9 +314,22 @@ function KeysPage() {
     })
   }
 
+  const copiedTimerRef = React.useRef<number | null>(null)
+
+  React.useEffect(() => () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = null
+    }
+  }, [])
+
   function markCopied(id: string): void {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+    }
     setCopiedId(id)
-    window.setTimeout(() => {
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null
       setCopiedId(cur => (cur === id ? null : cur))
     }, 1500)
   }
@@ -637,7 +650,7 @@ function KeysPage() {
                 const win = window as unknown as {
                   wbRequestsPanel?: { openFiltered?: (query: { apiKey?: string }) => void }
                 }
-                win.wbRequestsPanel?.openFiltered?.({ apiKey: k.id })
+                win.wbRequestsPanel?.openFiltered?.({ apiKey: `key:${k.id}` })
               }}
             >
               {t('日志')}
