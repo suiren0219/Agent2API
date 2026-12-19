@@ -3,6 +3,7 @@ import { Alert, Button, Empty, Spinner } from '@ui'
 import { t } from '../ui-kit/src/i18n'
 import { MaintenanceSettings } from './maintenance-settings'
 import { MaintenanceWarmupDialog } from './maintenance-warmup-dialog'
+import { MaintenanceAiDispatchDialog } from './maintenance-ai-dispatch-dialog'
 import { MaintenanceRecords } from './maintenance-records'
 import { MaintenanceSummary } from './maintenance-summary'
 import { hasFailures, maintenanceMessage } from './maintenance-format'
@@ -42,6 +43,7 @@ export function MaintenancePanel({ api, active = true, revision = 0, onAccount, 
   const [busy, setBusy] = React.useState<MaintenanceTaskId | ''>('')
   const [settingsOpen, setSettingsOpen] = React.useState(false)
   const [warmupConfigOpen, setWarmupConfigOpen] = React.useState(false)
+  const [aiDispatchOpen, setAiDispatchOpen] = React.useState(false)
   const [expanded, setExpanded] = React.useState('')
   const [details, setDetails] = React.useState<Record<string, MaintenanceDetail>>({})
   const [detailLoading, setDetailLoading] = React.useState('')
@@ -202,8 +204,11 @@ export function MaintenancePanel({ api, active = true, revision = 0, onAccount, 
 
   return <div className='maintenance-page'>
     <div className='maintenance-heading'>
-      <p>{t('查看凭证、账号预热、模型目录、软件与插件更新的每次维护结果，失败和跳过都有原因')}</p>
+      <p>{t('查看凭证、AI 调度优化、账号预热、模型目录、软件与插件更新的每次维护结果，失败和跳过都有原因')}</p>
       <div className='maintenance-heading-actions'>
+        {api.getAiDispatchConfig ? (
+          <Button variant='default' size='sm' onClick={() => setAiDispatchOpen(true)}>{t('AI 调度优化')}</Button>
+        ) : null}
         <Button variant='outline' size='sm' disabled={loading} onClick={() => void load()}>{loading ? <Spinner /> : null}{loading ? t('加载中…') : t('刷新记录')}</Button>
         <Button variant='outline' size='sm' disabled={!overview?.tasks.length} onClick={() => setSettingsOpen(true)}>{t('维护设置')}</Button>
       </div>
@@ -228,6 +233,7 @@ export function MaintenancePanel({ api, active = true, revision = 0, onAccount, 
         onRun={id => void execute(id)}
         onShowLatest={showLatest}
         onOpenWarmupConfig={api.getWarmupConfig ? () => setWarmupConfigOpen(true) : undefined}
+        onOpenAiDispatchConfig={api.getAiDispatchConfig ? () => setAiDispatchOpen(true) : undefined}
       />
       <MaintenanceRecords
         compact={compact}
@@ -262,6 +268,21 @@ export function MaintenancePanel({ api, active = true, revision = 0, onAccount, 
         onClose={() => setSettingsOpen(false)}
         onSaved={() => void load(true)}
         onOpenWarmupConfig={api.getWarmupConfig ? () => setWarmupConfigOpen(true) : undefined}
+        onOpenAiDispatchConfig={api.getAiDispatchConfig ? () => setAiDispatchOpen(true) : undefined}
+      />
+    ) : null}
+    {aiDispatchOpen ? (
+      <MaintenanceAiDispatchDialog
+        api={api}
+        onClose={() => setAiDispatchOpen(false)}
+        onSaved={msg => {
+          latestNotify.current?.(msg || t('AI 调度优化配置已保存'), 'ok')
+          void load(true)
+          void onChanged?.()
+        }}
+        onRunNow={async () => {
+          await execute('aiDispatchOptimizer')
+        }}
       />
     ) : null}
     {warmupConfigOpen ? (

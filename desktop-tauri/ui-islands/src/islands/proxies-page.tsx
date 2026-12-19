@@ -23,24 +23,9 @@ import { COL_CLASS, closeColumnPanel, headerAlign as proxyHeaderAlign, repaintCo
 import { TableFooter, useClientPaging } from './table-shell'
 import { t } from '../i18n'
 import { formatProxyUsageAccount, proxyServiceLabels } from '../../../ui-shared/proxy-usage'
-import { shouldShowProxyRetirement } from '../../../ui-shared/proxy-retirement'
-import { ProxyRetirementDialog } from '../../../ui-shared/proxy-retirement-dialog'
-
-let noticeRevision = 0
-const noticeListeners = new Set<() => void>()
-function enteredPage(): void {
-  if (!shouldShowProxyRetirement()) return
-  noticeRevision += 1
-  noticeListeners.forEach(listener => listener())
-}
 
 function ProxiesPage() {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
-  const notice = React.useSyncExternalStore(listener => {
-    noticeListeners.add(listener)
-    return () => { noticeListeners.delete(listener) }
-  }, () => noticeRevision)
-  const [noticeOpen, setNoticeOpen] = React.useState(false)
   const [modal, setModal] = React.useState<{ item: ProxyPoolItem | null } | null>(null)
   const [deleteTarget, setDeleteTarget] = React.useState<ProxyDeleteTarget | null>(null)
   const [settingsOpen, setSettingsOpen] = React.useState(false)
@@ -74,7 +59,6 @@ function ProxiesPage() {
   const paging = useClientPaging(shown.length, 'proxies')
   const pageRows = paging.paged ? paging.slice(shown) : shown
 
-  React.useEffect(() => { if (notice > 0) setNoticeOpen(true) }, [notice])
   React.useEffect(() => { paging.goto(1) }, [scope, query, protocol, status])
   React.useLayoutEffect(() => {
     if (!setupColumns(() => forceTick())) {
@@ -393,7 +377,6 @@ function ProxiesPage() {
           await executeBatchRemove(deleteTarget.items, deleteTarget.skipped, options)
         }
       }} /> : null}
-    <ProxyRetirementDialog open={noticeOpen} onClose={() => setNoticeOpen(false)} t={t} />
   </>
 }
 
@@ -500,7 +483,7 @@ declare global {
 
 window.wbProxiesPanel = {
   load: () => loadPanel(),
-  activate: enteredPage,
+  activate: () => {},
   selectScope: (next: ProxyScope) => setScope(next),
   visibleColumns: () => visibleColumns().map(column => ({ key: column.key })),
 }
@@ -515,6 +498,6 @@ function mount(): void {
       <ProxiesPage />
     </IslandErrorBoundary>,
   )
-  if (wb().wbApp?.currentPage === 'proxies') { enteredPage(); void loadPanel() }
+  if (wb().wbApp?.currentPage === 'proxies') void loadPanel()
 }
 mountOnPage('proxies', PAGE_SELECTOR, mount)

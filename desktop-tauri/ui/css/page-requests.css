@@ -1200,3 +1200,164 @@
 .cv-toolcall-name { margin-bottom: 3px; color: var(--text-3); font-size: 11.5px; }
 .cv-pre { max-height: 220px; font-size: 11px; }
 .cv-parse-empty { color: var(--text-3); font-size: 12px; }
+
+/* ─── 请求页顶部高密度汇总条 + 已激活筛选胶囊 + 宽屏 Master-Detail 分栏 ─── */
+.req-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+  padding: 5px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--surface-inset);
+}
+.req-summary-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.req-summary-kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.req-summary-kpi.is-live { align-items: center; }
+.req-summary-k { color: var(--text-3); font-size: 11px; }
+.req-summary-v { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text); }
+.req-summary-v.is-ok { color: var(--ok); }
+.req-summary-v.is-warn { color: var(--warn); }
+.req-summary-v.is-danger { color: var(--danger); }
+.req-summary-v.is-info { color: var(--info); }
+.req-summary-sub { color: var(--text-3); font-family: var(--font-mono); font-size: 10.5px; }
+
+.req-active-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.req-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  height: 22px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--primary-bd);
+  background: var(--primary-soft);
+  color: var(--primary-fg);
+  font-size: 11px;
+}
+.req-filter-chip-k { opacity: 0.72; flex: none; }
+.req-filter-chip-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.req-filter-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+}
+.req-filter-chip-x:hover { background: color-mix(in srgb, var(--primary) 18%, transparent); }
+.req-filter-chip-reset {
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+.req-filter-chip-reset:hover { color: var(--text); text-decoration: underline; }
+
+.req-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  overflow: hidden;
+}
+.req-workspace.has-split {
+  grid-template-columns: minmax(0, 1fr) minmax(430px, 480px);
+  gap: 10px;
+}
+.req-workspace > #req-list {
+  min-height: 0;
+  height: 100%;
+}
+
+.req-split-detail {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+.req-split-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface-inset);
+}
+.req-split-tabs {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+.req-split-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-gutter: stable;
+}
+.req-split-body .req-detail-kpi-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.req-split-body .req-detail-flow.is-three-hop {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.req-split-body .req-detail-flow.is-three-hop .req-detail-flow-arrow {
+  transform: rotate(90deg);
+  justify-self: center;
+}
+.req-split-body .req-detail-kv-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+.req-split-body .req-detail-kv-item:nth-child(odd) {
+  border-right: none;
+}
+.req-split-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-inset);
+}

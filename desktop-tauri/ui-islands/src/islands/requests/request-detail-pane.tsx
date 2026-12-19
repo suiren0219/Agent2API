@@ -664,6 +664,11 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
                   {clientLabel}
                 </Badge>
               ) : null}
+              {clientIp ? (
+                <Badge variant='outline' shape='tag' className='font-mono text-[10.5px]' title={t('客户端 IP')}>
+                  {clientIp}
+                </Badge>
+              ) : null}
             </div>
             {requestedModelText ? (
               <div className='mt-0.5 font-mono text-[11px] text-muted-foreground'>

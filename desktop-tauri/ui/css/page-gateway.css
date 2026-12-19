@@ -269,14 +269,22 @@
 .models-table .c-alias { width: 39%; }
 .models-table .c-act { width: 9.5%; }
 .keys-table .k-name { width: 17.5%; }
-.keys-table .k-key { width: 17.5%; }
+.keys-table .k-key { width: 15.5%; }
 .keys-table .k-concurrency { width: 12%; }
 .keys-table .k-usage { width: 17.5%; }
-.keys-table .k-time { width: 10.5%; }
-.keys-table .k-state { width: 5.5%; }
-.keys-table .k-act { width: 19.5%; }
+.keys-table .k-time { width: 9%; }
+.keys-table .k-state { width: 6.5%; }
+.keys-table .k-act { width: 22%; }
+.keys-table td.cell-act .row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 2px;
+  white-space: nowrap;
+}
 @media (min-width: 768px) {
-  .keys-table { min-width: 960px; }
+  .keys-table { min-width: 900px; }
 }
 .proxies-table .p-pick { width: 38px; }
 .proxies-table .p-addr { width: 19%; }

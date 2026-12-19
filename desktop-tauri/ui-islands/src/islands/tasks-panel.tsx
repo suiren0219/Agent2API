@@ -4,7 +4,7 @@ import { mountOnPage } from '../island-lazy'
 import { IslandErrorBoundary } from '../island-error-boundary'
 import { t } from '../i18n'
 import { MaintenancePanel } from '../../../ui-shared/maintenance-panel'
-import type { MaintenanceApi, MaintenanceDetail, MaintenanceOverview, MaintenanceQuery, MaintenanceTask, MaintenanceTaskId, MaintenanceTaskPatch, WarmupConfig, WarmupConfigPayload } from '../../../ui-shared/maintenance-types'
+import type { AiDispatchConfig, AiDispatchConfigPayload, AiDispatchPlan, MaintenanceApi, MaintenanceDetail, MaintenanceOverview, MaintenanceQuery, MaintenanceTask, MaintenanceTaskId, MaintenanceTaskPatch, WarmupConfig, WarmupConfigPayload } from '../../../ui-shared/maintenance-types'
 
 type Host = {
   workbuddyDesktop?: {
@@ -15,6 +15,9 @@ type Host = {
     saveScheduledTask(id: string, patch: MaintenanceTaskPatch): Promise<MaintenanceTask>
     getWarmupConfig?(): Promise<WarmupConfigPayload>
     saveWarmupConfig?(config: WarmupConfig): Promise<{ config: WarmupConfig; task?: MaintenanceTask }>
+    getAiDispatchConfig?(): Promise<AiDispatchConfigPayload>
+    saveAiDispatchConfig?(config: AiDispatchConfig): Promise<{ config: AiDispatchConfig; task?: MaintenanceTask }>
+    applyAiDispatchPlan?(): Promise<{ applied: boolean; plan: AiDispatchPlan; task?: MaintenanceTask }>
   }
   wbApp?: {
     readonly currentPage?: string
@@ -45,6 +48,21 @@ const api: MaintenanceApi = {
     const b = bridge()
     if (!b.saveWarmupConfig) throw new Error(t('预热配置接口不可用，请更新网关并重新打开页面'))
     return b.saveWarmupConfig(config)
+  },
+  getAiDispatchConfig: () => {
+    const b = bridge()
+    if (!b.getAiDispatchConfig) throw new Error(t('AI 调度配置接口不可用，请更新网关并重新打开页面'))
+    return b.getAiDispatchConfig()
+  },
+  saveAiDispatchConfig: config => {
+    const b = bridge()
+    if (!b.saveAiDispatchConfig) throw new Error(t('AI 调度配置接口不可用，请更新网关并重新打开页面'))
+    return b.saveAiDispatchConfig(config)
+  },
+  applyAiDispatchPlan: () => {
+    const b = bridge()
+    if (!b.applyAiDispatchPlan) throw new Error(t('AI 调度应用接口不可用，请更新网关并重新打开页面'))
+    return b.applyAiDispatchPlan()
   },
 }
 

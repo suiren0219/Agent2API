@@ -840,6 +840,9 @@ const BRIDGE_JS: &str = r#"
     getWarmupConfig: () => call('GET', '/api/maintenance/warmup/config'),
     saveWarmupConfig: config => call('POST', '/api/maintenance/warmup/config', { config }),
     runManualWarmup: payload => call('POST', '/api/maintenance/warmup/manual', payload || {}),
+    getAiDispatchConfig: () => call('GET', '/api/maintenance/ai-dispatch/config'),
+    saveAiDispatchConfig: config => call('POST', '/api/maintenance/ai-dispatch/config', { config }),
+    applyAiDispatchPlan: () => call('POST', '/api/maintenance/ai-dispatch/apply', {}),
     getScheduledTasks: () => call('GET', '/api/scheduled-tasks'),
     saveScheduledTask: (id, patch) =>
       call('PATCH', '/api/scheduled-tasks/' + encodeURIComponent(String(id || '')), patch),

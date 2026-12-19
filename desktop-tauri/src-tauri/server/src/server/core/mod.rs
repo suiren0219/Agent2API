@@ -64,6 +64,7 @@
 pub(crate) mod panel_events;
 pub mod account_order;
 pub mod account_warmup;
+pub mod ai_dispatch_optimizer;
 pub mod advertisements;
 pub mod docs;
 pub mod accounts_list;

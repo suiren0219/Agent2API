@@ -45,7 +45,7 @@ export const ReportDailyTrend = React.memo(function ReportDailyTrend({ summary, 
   summary: StatsSummary | null; loading: React.ReactNode; metric: MetricKind
 }) {
   const pricing = usePricingDisplay()
-  const [dimension, setDimension] = React.useState<TrendDimension>('models')
+  const [dimension, setDimension] = React.useState<TrendDimension>('apiKeys')
   const [mode, setMode] = React.useState<TrendMode>('trend')
   const [type, setType] = React.useState<'bar' | 'line'>('bar')
   const [selected, setSelected] = React.useState('__all__')

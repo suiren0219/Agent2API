@@ -46,6 +46,7 @@ function scopeColumnTitle(taskId: MaintenanceTaskId | undefined): string {
 
 function changeColumnTitle(taskId: MaintenanceTaskId | undefined): string {
   if (taskId === 'credentialMaintenance') return t('凭证变化')
+  if (taskId === 'aiDispatchOptimizer') return t('顺位调整')
   if (taskId === 'accountWarmup') return t('预热结果')
   if (taskId === 'modelRefresh') return t('模型目录')
   return t('检查结果')
@@ -173,7 +174,7 @@ export function MaintenanceDetailDialog({ detail, loading, error, busy, onReload
             })}{!shown.length ? <TableRow><TableCell colSpan={6}><Empty>{emptyText}</Empty></TableCell></TableRow> : null}</TableBody>
           </Table>
           {detail.metadata ? <div className='maintenance-metadata'>
-            <span>{detail.taskId === 'pluginCatalogCheck' ? t('官网社区插件目录') : `${t('模型基础信息')} · models.dev`}</span>
+            <span>{detail.taskId === 'pluginCatalogCheck' ? t('官网社区插件目录') : detail.taskId === 'aiDispatchOptimizer' ? t('AI 调度分析总结') : `${t('模型基础信息')} · models.dev`}</span>
             <ItemStatus status={detail.metadata.status} />
             <span>{detail.taskId === 'modelRefresh' && detail.metadata.status === 'refreshed'
               ? t('已更新 {n} 条', { n: detail.metadata.count ?? 0 })

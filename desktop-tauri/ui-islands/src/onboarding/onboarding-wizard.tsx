@@ -77,10 +77,10 @@ export function OnboardingWizard() {
   const canConfigServer = hasServerSettings()
   const steps: Array<{ id: WizardStepId; label: string }> = canConfigServer
     ? [
-        { id: 'preferences', label: t('语言与外观') },
+        { id: 'preferences', label: t('界面外观') },
         { id: 'server', label: t('服务器连接') },
       ]
-    : [{ id: 'preferences', label: t('语言与外观') }]
+    : [{ id: 'preferences', label: t('界面外观') }]
 
   const activeStep: WizardStepId =
     canConfigServer && onboarding.wizardStep === 'server' ? 'server' : 'preferences'
@@ -88,7 +88,7 @@ export function OnboardingWizard() {
   const isLastStep = stepIndex >= steps.length - 1
 
   const title =
-    activeStep === 'server' ? t('选择网关运行方式') : t('选择语言与界面外观')
+    activeStep === 'server' ? t('选择网关运行方式') : t('选择界面外观')
   const subtitle =
     activeStep === 'server'
       ? t('可直接使用本机内置服务，也可作为客户端连接已部署的远端服务器')

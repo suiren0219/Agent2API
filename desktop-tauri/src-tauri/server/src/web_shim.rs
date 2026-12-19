@@ -2440,6 +2440,9 @@ pub fn shim_js() -> &'static str {
     getWarmupConfig: function () { return call('GET', '/api/maintenance/warmup/config'); },
     saveWarmupConfig: function (config) { return call('POST', '/api/maintenance/warmup/config', { config: config }); },
     runManualWarmup: function (payload) { return call('POST', '/api/maintenance/warmup/manual', payload || {}); },
+    getAiDispatchConfig: function () { return call('GET', '/api/maintenance/ai-dispatch/config'); },
+    saveAiDispatchConfig: function (config) { return call('POST', '/api/maintenance/ai-dispatch/config', { config: config }); },
+    applyAiDispatchPlan: function () { return call('POST', '/api/maintenance/ai-dispatch/apply', {}); },
     getScheduledTasks: function () { return call('GET', '/api/scheduled-tasks'); },
     saveScheduledTask: function (id, patch) {
       return call('PATCH', '/api/scheduled-tasks/' + encodeURIComponent(String(id || '')), patch);

@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client'
 import {
   Alert, Badge, Button, SegmentedControl, StatusDot, Toggle,
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  Card, CardContent, Empty, cn,
+  Card, CardContent, Empty, cn, useMediaQuery,
 } from '@ui'
 import {
   TableFooter,
@@ -37,14 +37,17 @@ import {
   type RequestEntry,
   type VisibleColumn,
 } from './requests/request-cells'
-import { type RequestSummary } from './requests/request-summary-bar'
+import { RequestSummaryStrip, type RequestSummary } from './requests/request-summary-bar'
+import { RequestDetailInline } from './request-detail'
 import {
   ALL_STATUS_LABEL,
   ALL_STREAM_LABEL,
   CUSTOM_RANGE_KEY,
   DEFAULT_FILTERS,
   DEFAULT_RANGE,
+  EVENT_LABEL,
   FILTER_OPTIONS_TTL_MS,
+  ORIGIN_OPTIONS,
   PAGE_SIZES,
   RANGES,
   RANGE_OPTIONS,
@@ -254,6 +257,8 @@ function RequestsPage() {
   const [apiKeyOptions, setApiKeyOptions] = React.useState<SourceOption[]>([])
   const [dates, setDates] = React.useState<LogDates | null>(() => current.dates)
   const [activeRowKey, setActiveRowKey] = React.useState('')
+  const [splitTarget, setSplitTarget] = React.useState<{ id: string; entry: RequestEntry } | null>(null)
+  const wideSplit = useMediaQuery('(min-width: 1180px)')
   const [, setColumnsVersion] = React.useState(0)
 
   const listRef = React.useRef<HTMLDivElement | null>(null)
@@ -328,7 +333,11 @@ function RequestsPage() {
         applyOffset(lastOffset)
         return loadPanel({ silent })
       }
-      if (resetPage) pendingScrollRef.current = 0
+      if (resetPage) {
+        pendingScrollRef.current = 0
+        setSplitTarget(null)
+        setActiveRowKey('')
+      }
       setLiveNow(now)
       paint(next, next.entries)
       if (!silent && (filterOptionsAt > 0 || hasLabeledAdvancedFilter(current.filters))) void refreshFilterOptions()
@@ -428,10 +437,24 @@ function RequestsPage() {
   const hasRunning = data.entries.some(isRunning)
   React.useEffect(() => {
     if (!hasRunning) return
-    const timer = window.setInterval(() => {
-      if (!document.hidden && shared().wbApp?.currentPage === 'requests') setLiveNow(Date.now())
-    }, 1000)
-    return () => window.clearInterval(timer)
+    let timer: number | null = null
+    const syncTimer = () => {
+      const active = !document.hidden && shared().wbApp?.currentPage === 'requests'
+      if (active && timer === null) {
+        timer = window.setInterval(() => setLiveNow(Date.now()), 1000)
+      } else if (!active && timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    syncTimer()
+    document.addEventListener('visibilitychange', syncTimer)
+    window.addEventListener('wb:page', syncTimer)
+    return () => {
+      if (timer !== null) window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', syncTimer)
+      window.removeEventListener('wb:page', syncTimer)
+    }
   }, [hasRunning])
 
   React.useLayoutEffect(() => {
@@ -493,18 +516,34 @@ function RequestsPage() {
   const entriesRef = React.useRef(data.entries)
   entriesRef.current = data.entries
 
-  const openEntryDetail = React.useCallback((entry: RequestEntry, index: number): void => {
+  const openEntryDetail = React.useCallback((entry: RequestEntry, index: number, forceDialog = false): void => {
     const id = entry.id ? String(entry.id) : ''
     if (!id && !entry.hasClientEvidence && !entry.clientEvidence && !entry.rowId) return
     const key = rowIdentity(entry)
     setActiveRowKey(key)
+    if (wideSplit && !forceDialog) {
+      setSplitTarget({ id, entry })
+      return
+    }
+    setSplitTarget(null)
     void shared().wbRequestDetail?.open?.(id, entry, {
       entries: entriesRef.current,
       index,
       onSelectKey: nextKey => setActiveRowKey(nextKey),
       onClose: () => setActiveRowKey(''),
     })
+  }, [wideSplit])
+
+  const closeSplitDetail = React.useCallback(() => {
+    setSplitTarget(null)
+    setActiveRowKey('')
   }, [])
+
+  React.useEffect(() => {
+    if (!wideSplit && splitTarget) {
+      setSplitTarget(null)
+    }
+  }, [wideSplit, splitTarget])
 
   const onRowClick = React.useCallback((event: React.MouseEvent, entry: RequestEntry, index: number): void => {
     const target = event.target as HTMLElement | null
@@ -536,6 +575,14 @@ function RequestsPage() {
 
   const statusActive = !runningOnly && Boolean(filters.status)
   const streamActive = Boolean(filters.stream)
+  const apiKeyActive = Boolean(filters.apiKey)
+  const apiKeySelectOptions = React.useMemo(() => {
+    const base = [{ value: '', label: t('全部 Key') }, ...apiKeyOptions.map(item => ({ value: item.value, label: t(item.label) }))]
+    if (filters.apiKey && !base.some(item => item.value === filters.apiKey)) {
+      base.push({ value: filters.apiKey, label: filters.apiKey })
+    }
+    return base
+  }, [apiKeyOptions, filters.apiKey])
 
   const showErrorInline = !columns.some(column => column.key === 'error')
   const statusHidden = !columns.some(column => column.key === 'process')
@@ -589,6 +636,47 @@ function RequestsPage() {
     return out
   })()
 
+  const activeFilterChips = React.useMemo(() => {
+    const chips: { key: string; label: string; value: string; onClear: () => void }[] = []
+    if (filters.provider) {
+      const label = providerSelectOptions.find(item => item.value === filters.provider)?.label || filters.provider
+      chips.push({ key: 'provider', label: t('提供商'), value: label, onClear: () => onSelectChange({ provider: '' }) })
+    }
+    if (filters.model) {
+      chips.push({ key: 'model', label: t('模型'), value: filters.model, onClear: () => onSelectChange({ model: '' }) })
+    }
+    if (filters.apiKey) {
+      const label = apiKeyOptions.find(item => item.value === filters.apiKey)?.label || filters.apiKey
+      chips.push({ key: 'apiKey', label: 'API Key', value: t(label), onClear: () => onSelectChange({ apiKey: '' }) })
+    }
+    if (filters.client !== ALL_CLIENTS) {
+      const label = clientOptions.find(item => clientFilterValue(item.value) === filters.client)?.label || filters.client
+      chips.push({ key: 'client', label: t('来源'), value: label, onClear: () => onSelectChange({ client: ALL_CLIENTS }) })
+    }
+    if (filters.clientIp?.trim()) {
+      const ipText = filters.clientIp.trim() === '__unknown__' ? t('未记录 IP') : filters.clientIp.trim()
+      chips.push({ key: 'clientIp', label: t('客户端 IP'), value: ipText, onClear: () => onSelectChange({ clientIp: '' }) })
+    }
+    if (filters.origin) {
+      const label = ORIGIN_OPTIONS.find(item => item.value === filters.origin)?.label || filters.origin
+      chips.push({ key: 'origin', label: t('记录来源'), value: label, onClear: () => onSelectChange({ origin: '' }) })
+    }
+    if (filters.event) {
+      chips.push({ key: 'event', label: t('处理'), value: EVENT_LABEL[filters.event] || filters.event, onClear: () => onSelectChange({ event: '' }) })
+    }
+    return chips
+  }, [filters, providerSelectOptions, apiKeyOptions, clientOptions])
+
+  const splitActiveIndex = React.useMemo(() => {
+    if (!splitTarget || !activeRowKey) return -1
+    return data.entries.findIndex(item => rowIdentity(item) === activeRowKey)
+  }, [splitTarget, activeRowKey, data.entries])
+
+  const splitEntry = splitTarget
+    ? (splitActiveIndex >= 0 ? data.entries[splitActiveIndex] : splitTarget.entry)
+    : null
+  const splitOpen = Boolean(wideSplit && splitEntry)
+
   return (
     <Card render={<section />} className='panel req-panel'>
       <PageAutoRefresh id='requestsAutoRefresh' settings={auto} onRefresh={() => loadPanel()} />
@@ -605,6 +693,22 @@ function RequestsPage() {
           }} onClear={() => onRangeChange(DEFAULT_RANGE)} /> : null}
 
           <span className='req-toolbar-divider' aria-hidden='true' />
+
+          <Select value={filters.apiKey}
+            onOpenChange={open => { if (open) void refreshFilterOptions() }}
+            onValueChange={next => onSelectChange({ apiKey: String(next ?? '') })}>
+            <SelectTrigger id='req-quick-apikey' className={cn('min-w-[126px] max-w-[190px]', apiKeyActive && 'req-filter-active')}
+              aria-label={t('按 API Key 快速筛选')}>
+              <SelectValue>
+                {apiKeySelectOptions.find(item => item.value === filters.apiKey)?.label ?? t('全部 Key')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {apiKeySelectOptions.map(option => (
+                <SelectItem key={option.value || '__all__'} value={option.value}>{option.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
 
           <Select value={filters.status} disabled={runningOnly}
             onValueChange={next => onSelectChange({ status: String(next ?? '') })}>
@@ -677,6 +781,53 @@ function RequestsPage() {
           </div>
         </div>
 
+        {data.summary && !data.error ? (
+          <RequestSummaryStrip
+            summary={data.summary}
+            pricing={pricing}
+            status={filters.status}
+            stream={filters.stream}
+            event={filters.event}
+            runningOnly={runningOnly}
+            onToggleFailed={() => {
+              if (runningOnly) applyRunningOnly(false)
+              onSelectChange({ status: !runningOnly && filters.status === 'error' ? '' : 'error' })
+            }}
+            onToggleNonStream={() => {
+              onSelectChange({ stream: filters.stream === 'non_stream' ? '' : 'non_stream' })
+            }}
+            onToggleEvent={kind => {
+              onSelectChange({ event: filters.event === kind ? '' : kind })
+            }}
+          />
+        ) : null}
+
+        {activeFilterChips.length > 0 ? (
+          <div className='req-active-chips' aria-label={t('当前生效筛选条件')}>
+            {activeFilterChips.map(chip => (
+              <span key={chip.key} className='req-filter-chip'>
+                <span className='req-filter-chip-k'>{chip.label}</span>
+                <span className='req-filter-chip-v' title={chip.value}>{chip.value}</span>
+                <button
+                  type='button'
+                  className='req-filter-chip-x'
+                  aria-label={t('清除{label}筛选', { label: chip.label })}
+                  onClick={chip.onClear}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <button
+              type='button'
+              className='req-filter-chip-reset'
+              onClick={() => onSelectChange({ client: ALL_CLIENTS, clientIp: '', provider: '', model: '', apiKey: '', origin: '', event: '' })}
+            >
+              {t('清除全部')}
+            </button>
+          </div>
+        ) : null}
+
         {data.loaded && !data.error && !data.requestLogEnabled ? (
           <Alert variant='warning' className='mb-3 flex flex-wrap items-center justify-between gap-3'>
             <span>{t('当前已关闭请求日志明细记录，新转发的请求不再写入此处；按天报表、限流与 Key 用量仍正常统计。')}</span>
@@ -693,12 +844,33 @@ function RequestsPage() {
           </Alert>
         ) : null}
 
-        <div className='log-list' id='req-list' ref={listRef}>
-          {data.error
-            ? <Empty className='log-empty'>{data.error}</Empty>
-            : data.entries.length
-              ? [headRow(columns, namesHidden, getRequestHeaderAlign()), ...rows]
-              : <Empty className='log-empty'>{emptyText(data)}</Empty>}
+        <div className={cn('req-workspace', splitOpen && 'has-split')}>
+          <div className='log-list' id='req-list' ref={listRef}>
+            {data.error
+              ? <Empty className='log-empty'>{data.error}</Empty>
+              : data.entries.length
+                ? [headRow(columns, namesHidden, getRequestHeaderAlign()), ...rows]
+                : <Empty className='log-empty'>{emptyText(data)}</Empty>}
+          </div>
+
+          {splitOpen && splitEntry ? (
+            <RequestDetailInline
+              id={splitEntry.id ? String(splitEntry.id) : (splitTarget?.id || '')}
+              row={splitEntry as unknown as Parameters<typeof RequestDetailInline>[0]['row']}
+              entries={data.entries as unknown as Parameters<typeof RequestDetailInline>[0]['entries']}
+              index={splitActiveIndex}
+              onSelectKey={nextKey => {
+                setActiveRowKey(nextKey)
+                const matched = data.entries.find(item => rowIdentity(item) === nextKey)
+                if (matched) setSplitTarget({ id: matched.id ? String(matched.id) : '', entry: matched })
+              }}
+              onClose={closeSplitDetail}
+              onPopout={(popId, popRow, popIndex) => {
+                const targetEntry = (popRow as RequestEntry | null) || splitEntry
+                openEntryDetail(targetEntry, popIndex >= 0 ? popIndex : Math.max(0, splitActiveIndex), true)
+              }}
+            />
+          ) : null}
         </div>
       </CardContent>
 

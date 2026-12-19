@@ -28,33 +28,8 @@
 <link rel="stylesheet" href="m/mobile.css" />
 
 <script>
-  // 语言引导：与 index.html / login.html 同一套解析规则（改一处必须同步改另两处）。
-  // 必须早于业务脚本，否则首屏会先按简体渲染再跳一下。
-  (function () {
-    var CODES = ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'pt-BR'];
-    var raw = null;
-    try { raw = localStorage.getItem('workbuddy-desktop-locale'); } catch (e) { /* 存储被禁 */ }
-    var locale = 'en';
-    if (raw && raw !== 'auto' && CODES.indexOf(raw) >= 0) {
-      locale = raw;
-    } else {
-      var tags = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language];
-      for (var i = 0; i < tags.length; i++) {
-        var tag = String(tags[i] || '').toLowerCase();
-        if (!tag) continue;
-        if (tag === 'zh-tw' || tag === 'zh-hk' || tag === 'zh-mo' || tag.indexOf('hant') >= 0) { locale = 'zh-Hant'; break; }
-        if (tag.indexOf('zh') === 0) { locale = 'zh-Hans'; break; }
-        if (tag.indexOf('ja') === 0) { locale = 'ja'; break; }
-        if (tag.indexOf('ko') === 0) { locale = 'ko'; break; }
-        if (tag.indexOf('pt') === 0) { locale = 'pt-BR'; break; }
-      }
-    }
-    document.documentElement.lang = locale;
-    // 简体没有词典目录（查不到即显示简体原文）；其余语言直接注入合并词典。
-    if (locale === 'zh-Hans') return;
-    window.__WB_I18N_INJECTED = true;
-    document.write('<script src="i18n/combined/' + locale + '.js"><\/script>');
-  })();
+  document.documentElement.lang = 'zh-Hans';
+  window.__WB_I18N_INJECTED = true;
 </script>
 <script src="i18n.js"></script>
 

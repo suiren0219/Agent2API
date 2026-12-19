@@ -28,12 +28,10 @@ import { TableFooter, useClientPaging } from './table-shell'
 import { t } from '../i18n'
 import { KeyModal } from './keys/keys-modal'
 import { KeyBatchModal } from './keys/keys-batch-modal'
-import { CcSwitchModal } from './keys/keys-cc-switch-modal'
 import { ConcurrencyCell, UsageCell } from './keys/keys-usage-limit'
 import {
   CheckIcon,
   CopyIcon,
-  ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
   InfoIcon,
@@ -261,7 +259,6 @@ function KeysPage() {
   const [batchModalOpen, setBatchModalOpen] = React.useState(false)
   const [batchBusy, setBatchBusy] = React.useState(false)
   const [selectedIds, setSelectedIds] = React.useState<ReadonlySet<string>>(() => new Set())
-  const [ccSwitchKey, setCcSwitchKey] = React.useState<KeyEntry | null>(null)
   const [, setVersion] = React.useState(0)
 
   const pendingRef = React.useRef<Set<string>>(new Set())
@@ -634,18 +631,16 @@ function KeysPage() {
             <Button
               size='sm'
               variant='ghost'
-              disabled={busyRow || !enabled || expired || !k.key}
-              title={
-                !enabled
-                  ? t('请先启用此 Key 再导入')
-                  : expired
-                    ? t('此 Key 已过期，请先延长有效期')
-                    : t('一键导入到 CC Switch')
-              }
-              onClick={() => setCcSwitchKey(k)}
+              disabled={busyRow}
+              title={t('查看这把 Key 的请求日志')}
+              onClick={() => {
+                const win = window as unknown as {
+                  wbRequestsPanel?: { openFiltered?: (query: { apiKey?: string }) => void }
+                }
+                win.wbRequestsPanel?.openFiltered?.({ apiKey: k.id })
+              }}
             >
-              <ExternalLinkIcon size={13} />
-              CC Switch
+              {t('日志')}
             </Button>
             <Button
               size='sm'
@@ -948,17 +943,6 @@ function KeysPage() {
                 )
               }
             }}
-          />
-        ) : null}
-
-        {ccSwitchKey ? (
-          <CcSwitchModal
-            entry={ccSwitchKey}
-            scopeSummary={scopeText(ccSwitchKey, accountsList, routingGroupsList)}
-            routingGroups={routingGroupsList}
-            accounts={accountsList}
-            modelsByProvider={modelsByProviderOf(data)}
-            onClose={() => setCcSwitchKey(null)}
           />
         ) : null}
       </Card>

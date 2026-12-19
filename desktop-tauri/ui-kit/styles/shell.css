@@ -5,11 +5,10 @@
   grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
-  transition: grid-template-columns 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .shell[data-sidebar-collapsed='true'] {
-  --sidebar-w: 64px;
+  --sidebar-w: 58px;
 }
 
 body.has-titlebar .shell {
@@ -21,16 +20,15 @@ body.has-titlebar .shell {
   z-index: 5;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px 12px 10px;
+  gap: 10px;
+  padding: 12px 10px 10px;
   background: var(--sidebar-bg);
   border-right: 1px solid var(--sidebar-border);
   overflow: hidden;
-  transition: padding 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .shell[data-sidebar-collapsed='true'] .sidebar {
-  padding: 14px 8px 10px;
+  padding: 12px 7px 10px;
 }
 
 .brand {
@@ -214,11 +212,22 @@ body.has-titlebar .shell {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   height: var(--topbar-h);
   padding: 0 max(var(--pad), calc((100% - var(--content-max)) / 2));
   border-bottom: 1px solid var(--hairline);
-  background: transparent;
+  background: var(--surface);
+}
+
+.topbar-theme-btn {
+  width: 28px;
+  height: 28px;
+  color: var(--text-2);
+  flex: 0 0 auto;
+}
+
+.topbar-theme-btn:hover {
+  color: var(--text);
 }
 
 .crumb {

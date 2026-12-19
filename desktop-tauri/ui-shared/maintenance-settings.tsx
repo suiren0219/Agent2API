@@ -14,6 +14,7 @@ type Draft = {
 function settingSummary(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('只刷新过期或即将过期的账号凭证')
+    case 'aiDispatchOptimizer': return t('每天定时巡检余额与积分到期时间，由 AI 分析并优化调度顺位')
     case 'accountWarmup': return t('按周期或满额状态发送极简对话，提前启动每周或 5 小时重置倒计时')
     case 'modelRefresh': return t('定期获取各提供商的最新模型清单')
     case 'updateCheck': return t('定期向官网查询软件新版本（与「更新设置」同步）')
@@ -22,12 +23,13 @@ function settingSummary(id: MaintenanceTaskId): string {
   }
 }
 
-export function MaintenanceSettings({ tasks, api, onClose, onSaved, onOpenWarmupConfig }: {
+export function MaintenanceSettings({ tasks, api, onClose, onSaved, onOpenWarmupConfig, onOpenAiDispatchConfig }: {
   tasks: MaintenanceTask[]
   api: MaintenanceApi
   onClose(): void
   onSaved(): void
   onOpenWarmupConfig?(): void
+  onOpenAiDispatchConfig?(): void
 }) {
   const [drafts, setDrafts] = React.useState<Record<string, Draft>>(() => Object.fromEntries(tasks.map(task => [task.id, {
     enabled: task.enabled,
@@ -46,7 +48,7 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved, onOpenWarmup
     event.preventDefault()
     if (saving.current) return
     for (const task of tasks) {
-      if (task.id === 'accountWarmup') continue
+      if (task.id === 'accountWarmup' || task.id === 'aiDispatchOptimizer') continue
       const draft = drafts[task.id]
       if (task.id === 'pluginCatalogCheck' && draft?.checkMode === 'follow') continue
       const value = draft?.interval.trim() ?? ''
@@ -61,7 +63,7 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved, onOpenWarmup
     try {
       for (const task of tasks) {
         const draft = drafts[task.id]
-        if (task.id === 'accountWarmup') {
+        if (task.id === 'accountWarmup' || task.id === 'aiDispatchOptimizer') {
           if (!unsaved.current.has(task.id) && task.enabled === draft.enabled) continue
           unsaved.current.add(task.id)
           const result = await api.save(task.id, { enabled: draft.enabled })
@@ -149,7 +151,27 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved, onOpenWarmup
                     </div>
                   </div>
                 ) : null}
-                {task.id === 'accountWarmup' ? (
+                {task.id === 'aiDispatchOptimizer' ? (
+                  <div className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
+                    <span className='truncate'>
+                      {task.scheduleSummary || (draft.enabled ? t('每日 AI 调度已开启') : t('每日 AI 调度已关闭'))}
+                    </span>
+                    {onOpenAiDispatchConfig ? (
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='xs'
+                        disabled={busy}
+                        onClick={() => {
+                          onClose()
+                          onOpenAiDispatchConfig()
+                        }}
+                      >
+                        {t('配置 AI 调度')}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : task.id === 'accountWarmup' ? (
                   <div className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
                     <span className='truncate'>
                       {task.scheduleSummary || (draft.enabled ? t('自动预热已开启') : t('自动预热已关闭'))}

@@ -6,6 +6,7 @@ import type { MaintenanceItem, MaintenanceRun, MaintenanceRunStatus, Maintenance
 export function maintenanceLabel(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('凭证维护')
+    case 'aiDispatchOptimizer': return t('AI 调度优化')
     case 'accountWarmup': return t('账号预热')
     case 'modelRefresh': return t('模型目录更新')
     case 'updateCheck': return t('软件检查更新')
@@ -17,6 +18,7 @@ export function maintenanceLabel(id: MaintenanceTaskId): string {
 export function maintenanceDescription(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('仅维护过期或即将过期的凭证')
+    case 'aiDispatchOptimizer': return t('每天定时巡检各账号余额与积分到期时间，调用 AI 生成并优化调度顺位')
     case 'accountWarmup': return t('按周期或满额状态发送极简对话，提前启动每周或 5 小时重置倒计时')
     case 'modelRefresh': return t('逐个提供商更新模型目录，模型基础信息单独列出结果')
     case 'updateCheck': return t('定期向官网检查软件新版本；与「更新设置」同步')
@@ -26,6 +28,7 @@ export function maintenanceDescription(id: MaintenanceTaskId): string {
 }
 
 export function maintenanceActionLabel(id: MaintenanceTaskId): string {
+  if (id === 'aiDispatchOptimizer') return t('立即分析')
   if (id === 'accountWarmup') return t('立即预热')
   return id === 'modelRefresh' ? t('立即更新') : t('立即检查')
 }
@@ -102,6 +105,7 @@ export function itemMessage(item: MaintenanceItem, taskId: MaintenanceTaskId): s
   if (item.message) return maintenanceMessage(item.message)
   if (item.status === 'refreshed') {
     if (taskId === 'credentialMaintenance') return t('已续期并确认凭证更新')
+    if (taskId === 'aiDispatchOptimizer') return t('已产出调度优化建议')
     if (taskId === 'modelRefresh') return t('已获取最新模型目录')
     if (taskId === 'updateCheck') return t('已完成版本检查')
     if (taskId === 'pluginCatalogCheck') return t('已完成社区插件检查与更新')

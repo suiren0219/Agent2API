@@ -442,14 +442,6 @@ export function DisplayPane({ snap }: { snap: SettingsSnapshot }) {
 
       {!target() && <GraphicsSettingsPanel />}
 
-      <Card render={<section />} className='panel'>
-        <PanelHead title={t('语言设置')} tip={TIPS.displayLanguage} />
-        <CardContent className='panel-body'>
-          <LanguageRow />
-          <div className='settings-state'>{STATES.languageHint}</div>
-        </CardContent>
-      </Card>
-
       <UnitsPanel snap={snap} />
 
       <BrandingSettingsPanel disabled={snap.busy !== null} />
@@ -489,51 +481,6 @@ export function DisplayPane({ snap }: { snap: SettingsSnapshot }) {
           app.js 渲染主侧边栏时读的是同一份。 */}
       <SidebarPane />
     </>
-  )
-}
-
-/**
- * 「界面语言」一行：下拉选 auto 或某个具体语言，选中即整页刷新。
- *
- * ── 为什么不进 settings-state 的后端模型 ──────────────────────
- * 语言只改本机界面文案：不碰转发、不碰账号，跟「主题 / 缩放 / 计量单位」同属纯前端
- * 偏好。所以它只读写 localStorage（键 workbuddy-desktop-locale，见 ui/i18n.js），
- * 与后端 desktop-settings.json 无关，也正因如此这里不需要受控 state —— 切换会
- * location.reload()，重载后本行自然按新值重新渲染。
- *
- * ── 选项文案为什么不都走 t() ─────────────────────────────────
- * 'auto' 的标签是中文键（跟随系统），要翻译；其余语言的 label 是**各语言自己的写法**
- * （English / 日本語 / 한국어 …），选之前就该看得懂，所以照搬 wbI18n.LOCALES，不翻译。
- */
-function LanguageRow() {
-  const api = window.wbI18n
-  const value = api?.rawLocale?.() ?? 'auto'
-  const locales = api?.LOCALES ?? []
-  const labelOf = (code: string): string => (
-    code === 'auto' ? t('跟随系统') : (locales.find(item => item.code === code)?.label ?? code)
-  )
-
-  return (
-    <div className='retention-list'>
-      <div className='retention-row'>
-        <Label htmlFor='settings-language'>{t('界面语言')}</Label>
-        <span className='prompt-input'>
-          {/* 与「界面缩放」同一个 Select 形态：展示文案显式给 SelectValue，不依赖 value 自动显示。
-              组件的 onValueChange 可能给 null（被清空），这里只在拿到非空值时切换 */}
-          <Select value={value} onValueChange={next => { if (next) api?.setLocale(next) }}>
-            <SelectTrigger id='settings-language' className='w-[200px]' aria-label={t('界面语言')}>
-              <SelectValue>{labelOf(value)}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value='auto'>{t('跟随系统')}</SelectItem>
-              {locales.map(item => (
-                <SelectItem key={item.code} value={item.code}>{item.label}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </span>
-      </div>
-    </div>
   )
 }
 

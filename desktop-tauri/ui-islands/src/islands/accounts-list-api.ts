@@ -2,7 +2,17 @@ import { t } from '../i18n'
 import { shared, type AccountRecord } from './accounts-shared'
 import type { AccountListPage, AccountListQuery } from '../../../ui-shared/accounts-list'
 
+const MAX_ACCOUNT_DETAIL_CACHE = 200
 const details = new Map<string, { account: AccountRecord; signature: string }>()
+function putAccountDetail(id: string, entry: { account: AccountRecord; signature: string }): void {
+  if (details.has(id)) details.delete(id)
+  details.set(id, entry)
+  while (details.size > MAX_ACCOUNT_DETAIL_CACHE) {
+    const oldest = details.keys().next().value
+    if (oldest === undefined) break
+    details.delete(oldest)
+  }
+}
 const pending = new Map<string, Promise<AccountRecord>>()
 const inflightQueries = new Map<string, Promise<AccountListPage<AccountRecord>>>()
 let detailsRevision = 0
@@ -53,7 +63,7 @@ export function cacheAccountDetails(accounts: AccountRecord[]): AccountRecord[] 
     if (saved && typeof fresh.listLimited !== 'boolean' && typeof saved.account.listLimited === 'boolean') {
       fresh.listLimited = saved.account.listLimited
     }
-    details.set(account.id, { account: fresh, signature })
+    putAccountDetail(account.id, { account: fresh, signature })
     return fresh
   })
 }

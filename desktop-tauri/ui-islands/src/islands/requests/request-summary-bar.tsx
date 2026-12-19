@@ -1,5 +1,7 @@
 import * as React from 'react'
+import { StatusDot } from '@ui'
 import { t } from '../../i18n'
+import { formatCost, type PricingDisplay } from '../model-pricing'
 import { ProcessSignalIcon, type SignalIconKind } from './request-signal-icons'
 
 export type RequestSummary = {
@@ -107,6 +109,80 @@ export function RequestQuickFacets({
         active={event === 'privacy'}
         toneClass='is-danger'
         onClick={() => onToggleEvent('privacy')}
+      />
+    </div>
+  )
+}
+
+export function RequestSummaryStrip({
+  summary,
+  pricing,
+  status,
+  stream,
+  event,
+  runningOnly,
+  onToggleFailed,
+  onToggleNonStream,
+  onToggleEvent,
+}: {
+  summary: RequestSummary
+  pricing: PricingDisplay
+  status: string
+  stream: string
+  event: string
+  runningOnly: boolean
+  onToggleFailed: () => void
+  onToggleNonStream: () => void
+  onToggleEvent: (kind: 'retry' | 'sensitive' | 'privacy') => void
+}) {
+  const completed = Math.max(0, summary.completed || (summary.ok + summary.failed))
+  const successRate = completed > 0 ? `${((summary.ok / completed) * 100).toFixed(1)}%` : '—'
+  const rateTone = completed > 0 && summary.ok / completed < 0.85
+    ? 'is-danger'
+    : completed > 0 && summary.ok / completed < 0.96
+      ? 'is-warn'
+      : 'is-ok'
+  const streamTotal = summary.stream + summary.nonStream
+  const streamPct = streamTotal > 0 ? `${Math.round((summary.stream / streamTotal) * 100)}%` : '—'
+
+  return (
+    <div className='req-summary-strip' aria-label={t('请求汇总与快速筛选')}>
+      <div className='req-summary-kpis'>
+        <span className='req-summary-kpi'>
+          <span className='req-summary-k'>{t('成功率')}</span>
+          <strong className={`req-summary-v ${rateTone}`}>{successRate}</strong>
+          <small className='req-summary-sub'>{summary.ok.toLocaleString('zh-CN')}/{completed.toLocaleString('zh-CN')}</small>
+        </span>
+        {summary.running > 0 ? (
+          <span className='req-summary-kpi is-live'>
+            <StatusDot pulse className='size-[5px] bg-info' />
+            <span className='req-summary-k'>{t('进行中')}</span>
+            <strong className='req-summary-v is-info'>{summary.running.toLocaleString('zh-CN')}</strong>
+          </span>
+        ) : null}
+        <span className='req-summary-kpi'>
+          <span className='req-summary-k'>{t('流式')}</span>
+          <strong className='req-summary-v'>{streamPct}</strong>
+        </span>
+        {summary.costUsd !== null && Number.isFinite(summary.costUsd) ? (
+          <span className='req-summary-kpi'>
+            <span className='req-summary-k'>{t('预估费用')}</span>
+            <strong className='req-summary-v'>
+              {formatCost(summary.costUsd, pricing.currency, pricing.exchangeRate)}
+            </strong>
+          </span>
+        ) : null}
+      </div>
+
+      <RequestQuickFacets
+        summary={summary}
+        status={status}
+        stream={stream}
+        event={event}
+        runningOnly={runningOnly}
+        onToggleFailed={onToggleFailed}
+        onToggleNonStream={onToggleNonStream}
+        onToggleEvent={onToggleEvent}
       />
     </div>
   )

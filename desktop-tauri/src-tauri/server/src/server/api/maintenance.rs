@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::server::core::{account_warmup, maintenance, scheduled_tasks};
+use crate::server::core::{account_warmup, ai_dispatch_optimizer, maintenance, scheduled_tasks};
 use crate::server::errors::not_found_response;
 use crate::server::http::{ok_json, parse_body, MAX_BODY_SIZE};
 use crate::server::ServerState;
@@ -46,6 +46,33 @@ pub async fn entry(State(state): State<ServerState>, request: axum::extract::Req
                 },
                 error,
             ),
+        },
+        (Method::GET, ["ai-dispatch", "config"]) => ok_json(ai_dispatch_optimizer::config_payload(state.store())),
+        (Method::PUT | Method::POST, ["ai-dispatch", "config"]) => {
+            let body = match axum::body::to_bytes(request.into_body(), MAX_BODY_SIZE).await {
+                Ok(body) => body,
+                Err(error) => return error_response(400, format!("请求体读取失败：{error}")),
+            };
+            let payload = match parse_body(&body) {
+                Ok(payload) => payload,
+                Err(error) => return error_response(400, error.message),
+            };
+            let raw_cfg = payload.get("config").cloned().unwrap_or(payload);
+            let cfg: ai_dispatch_optimizer::AiDispatchConfig = match serde_json::from_value(raw_cfg) {
+                Ok(cfg) => cfg,
+                Err(error) => return error_response(400, format!("AI 调度配置格式有误：{error}")),
+            };
+            match ai_dispatch_optimizer::save_config(cfg) {
+                Ok(saved) => ok_json(json!({
+                    "config": saved,
+                    "task": ai_dispatch_optimizer::task_card(),
+                })),
+                Err(error) => error_response(400, error),
+            }
+        }
+        (Method::POST, ["ai-dispatch", "apply"]) => match ai_dispatch_optimizer::apply_last_plan(state.store()) {
+            Ok(value) => ok_json(value),
+            Err(error) => error_response(400, error),
         },
         (Method::GET, ["warmup", "config"]) => ok_json(account_warmup::config_payload(state.store())),
         (Method::PUT | Method::POST, ["warmup", "config"]) => {
@@ -95,6 +122,13 @@ pub async fn entry(State(state): State<ServerState>, request: axum::extract::Req
             }
             if *task_id == account_warmup::TASK_ID {
                 return execution_response(account_warmup::run_full_task(
+                    state.store().clone(),
+                    state.upstream().clone(),
+                    true,
+                ));
+            }
+            if *task_id == ai_dispatch_optimizer::TASK_ID {
+                return execution_response(ai_dispatch_optimizer::run_full_task(
                     state.store().clone(),
                     state.upstream().clone(),
                     true,

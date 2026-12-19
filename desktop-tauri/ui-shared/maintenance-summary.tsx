@@ -31,6 +31,7 @@ export function MaintenanceSummary({
   onRun,
   onShowLatest,
   onOpenWarmupConfig,
+  onOpenAiDispatchConfig,
 }: {
   tasks: MaintenanceTask[]
   latest: Partial<Record<MaintenanceTaskId, MaintenanceRun>>
@@ -40,6 +41,7 @@ export function MaintenanceSummary({
   onRun(id: MaintenanceTaskId): void
   onShowLatest(id: MaintenanceTaskId): void
   onOpenWarmupConfig?(): void
+  onOpenAiDispatchConfig?(): void
 }) {
   const rows: TaskRow[] = tasks.map(task => {
     const run = latest[task.id]
@@ -51,10 +53,12 @@ export function MaintenanceSummary({
   const failedCount = rows.filter(row => row.failed).length
 
   const schedule = ({ task }: TaskRow) => {
-    if (task.id === 'accountWarmup') {
-      if (!task.enabled) return task.scheduleSummary || t('自动预热已关闭')
+    if (task.id === 'accountWarmup' || task.id === 'aiDispatchOptimizer') {
+      const closedText = task.id === 'aiDispatchOptimizer' ? t('每日 AI 调度已关闭') : t('自动预热已关闭')
+      const openedText = task.id === 'aiDispatchOptimizer' ? t('每日 AI 调度已开启') : t('自动预热已开启')
+      if (!task.enabled) return task.scheduleSummary || closedText
       return <>
-        <span>{task.scheduleSummary || t('自动预热已开启')}</span>
+        <span>{task.scheduleSummary || openedText}</span>
         {task.nextRunAt ? (
           <>
             <span className='maintenance-sep'>·</span>
@@ -156,6 +160,20 @@ export function MaintenanceSummary({
               <div className='maintenance-task-foot'>
                 <div className='maintenance-task-schedule'>{schedule(row)}</div>
                 <div className='flex shrink-0 items-center gap-2.5'>
+                  {row.task.id === 'aiDispatchOptimizer' && onOpenAiDispatchConfig ? (
+                    <button
+                      type='button'
+                      className='maintenance-task-link'
+                      onClick={event => {
+                        event.stopPropagation()
+                        onOpenAiDispatchConfig()
+                      }}
+                    >
+                      {row.task.aiDispatchPlan && !row.task.aiDispatchPlan.appliedAt && row.task.aiDispatchPlan.changedCount > 0
+                        ? t('方案与配置 ({n})', { n: row.task.aiDispatchPlan.changedCount })
+                        : t('AI 调度配置')}
+                    </button>
+                  ) : null}
                   {row.task.id === 'accountWarmup' && onOpenWarmupConfig ? (
                     <button
                       type='button'

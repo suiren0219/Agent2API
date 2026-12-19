@@ -1,9 +1,9 @@
 :root {
-  --sidebar-w: 216px;
-  --topbar-h: 50px;
+  --sidebar-w: 204px;
+  --topbar-h: 46px;
   --titlebar-h: 32px;
-  --pad: 20px;
-  --content-max: 80vw;
+  --pad: 16px;
+  --content-max: min(1680px, 100%);
   --sb-w: 10px;
   --sb-rgb: 15 23 42;
 }

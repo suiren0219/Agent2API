@@ -46,33 +46,41 @@
 }
 
 /* 外层 content 保留全站留白；报表内侧额外留 4px，避免卡片贴住滚动条。 */
-.report-page { display: grid; gap: 16px; min-width: 0; width: 100%; padding: 0 4px 16px; }
+.report-page { display: grid; gap: 12px; min-width: 0; width: 100%; padding: 0 4px 16px; }
+.report-tab-pane { display: grid; gap: 12px; min-width: 0; }
+.report-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
+.report-topbar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
 .report-page-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; }
-.report-page-heading [data-slot='page-title'] { font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: 0; }
+.report-page-heading [data-slot='page-title'] { font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: 0; }
 .report-page-heading [data-slot='page-description'] { margin-top: 2px; font-size: 12px; }
 .report-period-control { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 100%; margin-left: auto; }
 .report-period-controls { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .report-period-controls::-webkit-scrollbar { display: none; }
 .report-period-control [data-slot='segmented-control'] { flex-wrap: nowrap; flex-shrink: 0; }
 .report-page [data-slot='segmented-item'] { height: 24px; padding: 0 10px; }
-.report-date-caption { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.report-date-caption { display: flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .report-date-range { display: inline-flex; align-items: center; gap: 8px; }
 .report-date-sep { color: var(--text-3); font-size: 12px; }
-.report-card, .report-overview-block { border: 1px solid var(--hairline); border-radius: var(--r-md); background: var(--ui-card); box-shadow: none; }
-.report-card-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 44px; padding: 10px 16px 8px; border-bottom: 0; }
-.report-card-header [data-slot='card-title'] { flex: none; margin: 0; font-size: 13px; line-height: 20px; font-weight: 500; }
+.report-card, .report-overview-block { border: 1px solid var(--border); border-radius: var(--r-md); background: var(--ui-card); box-shadow: none; }
+.report-card-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 40px; padding: 9px 14px 7px; border-bottom: 0; }
+.report-card-header [data-slot='card-title'] { flex: none; margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
 .report-card-meta { color: var(--text-3); font-size: 11px; }
-.report-card-content { padding: 0 16px 12px; }
+.report-card-content { padding: 0 14px 12px; }
 .report-header-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.report-overview-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; }
-.report-stat { position: relative; border: 0; border-radius: 0; background: transparent; padding: 12px 16px; box-shadow: none; }
-.report-stat + .report-stat::before { content: ''; position: absolute; top: 16px; bottom: 16px; left: 0; width: 1px; background: var(--hairline); }
-.report-stat [data-slot='metric-label'] { margin-bottom: 4px; color: var(--text-3); font-size: 11px; line-height: 16px; }
-.report-stat [data-slot='metric-value'] { font-size: 26px; line-height: 30px; font-weight: 500; font-variant-numeric: tabular-nums; word-break: normal; overflow-wrap: anywhere; }
-.report-stat [data-slot='metric-value'] small { margin-left: 4px; font-size: 14px; font-weight: 400; }
+.report-overview-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; }
+.report-stat { position: relative; border: 0; border-radius: 0; background: transparent; padding: 10px 14px; box-shadow: none; }
+.report-stat.is-metric-active { background: color-mix(in srgb, var(--primary-soft) 45%, transparent); }
+.report-stat + .report-stat::before { content: ''; position: absolute; top: 12px; bottom: 12px; left: 0; width: 1px; background: var(--hairline); }
+.report-stat [data-slot='metric-label'] { margin-bottom: 3px; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.report-stat [data-slot='metric-value'] { font-size: 22px; line-height: 26px; font-weight: 600; font-variant-numeric: tabular-nums; word-break: normal; overflow-wrap: anywhere; }
+.report-stat [data-slot='metric-value'] small { margin-left: 3px; font-size: 13px; font-weight: 400; }
 .report-chart-reading strong small { margin-left: 4px; font-size: 12px; font-weight: 400; }
 .donut-center-value small, .report-cache-window [data-slot='metric-value'] small { margin-left: 4px; font-size: 13px; font-weight: 400; }
-.report-stat-caption { margin-top: 2px; font-size: 11px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.report-stat-caption { margin-top: 3px; font-size: 11px; line-height: 15px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.report-credit-triad { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 7px; font-size: 10.5px; color: var(--text-3); }
+.report-credit-triad b { color: var(--text-2); font-weight: 600; }
+.report-credit-triad .is-missing, .report-credit-triad .is-missing b { color: var(--warn); }
+.report-credit-triad .is-pct { padding: 0 4px; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-2); font-family: var(--font-mono); font-size: 10px; }
 .report-overview-grid > .empty { grid-column: 1 / -1; }
 .report-overview-secondary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 20px; padding: 8px 16px; border-top: 1px solid var(--hairline); color: var(--text-3); font-size: 11px; line-height: 16px; }
 .report-overview-secondary > span { display: flex; align-items: baseline; gap: 6px; }
@@ -479,6 +487,205 @@ button.report-credit-row { border: 0; background: transparent; color: inherit; f
 .chart-wrap:has(.report-compare-scroll),
 .chart-wrap:has(.report-chart-empty) { min-height: 0; }
 .chart-wrap:has(.report-compare-scroll) .report-compare-scroll { max-height: 320px; }
+
+/* 紧凑提供商积分池单行芯片流 + 完整积分池明细表 + 多维来源工作台表 */
+.report-credit-pool-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  border-top: 1px solid var(--hairline);
+  background: var(--ui-surface-inset);
+}
+.report-credit-pool-strip-label {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.report-credit-pool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.report-credit-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--hairline);
+  background: var(--ui-card);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.report-credit-chip-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.report-credit-chip strong { font-size: 11.5px; font-weight: 600; }
+.report-credit-chip small { font-family: var(--font-mono); font-size: 10px; color: var(--text-3); }
+.report-credit-chip small.is-missing { color: var(--warn); }
+
+.report-dense-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+}
+.report-dense-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.report-dense-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--table-head-bg);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+.report-dense-table thead th.is-num,
+.report-dense-table tbody td.is-num { text-align: right; white-space: nowrap; }
+.report-dense-table thead th.is-act,
+.report-dense-table tbody td.is-act { text-align: right; width: 64px; white-space: nowrap; }
+.report-dense-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--hairline);
+  vertical-align: middle;
+}
+.report-dense-table tbody tr:last-child td { border-bottom: 0; }
+.report-cov-cell { display: flex; align-items: center; gap: 8px; min-width: 100px; }
+.report-cov-pct { width: 34px; text-align: right; font-family: var(--font-mono); font-size: 11px; color: var(--text-2); }
+
+.report-source-filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--hairline);
+  background: var(--ui-surface-inset);
+}
+.report-source-search { width: min(240px, 100%); }
+.report-source-filter-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.report-source-workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
+  border-top: 1px solid var(--hairline);
+  min-height: 360px;
+}
+.report-source-table-pane {
+  max-height: 500px;
+  overflow: auto;
+  border-right: 1px solid var(--hairline);
+}
+.report-source-table { border: 0; }
+.report-source-row { cursor: pointer; }
+.report-source-row:hover td { background: var(--row-hover); }
+.report-source-row[data-selected='true'] td { background: color-mix(in srgb, var(--primary-soft) 60%, transparent); }
+.report-source-row[data-selected='true'] td:first-child { box-shadow: inset 3px 0 0 var(--primary); }
+.report-source-name-cell { max-width: 240px; }
+.report-keys-quick-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-top: 1px solid var(--hairline);
+}
+.report-live-conc {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.report-live-conc.is-active strong { color: var(--info); }
+.report-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex: none;
+}
+.report-live-conc.is-active .report-live-dot { background: var(--info); }
+.report-conc-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 78px;
+}
+.report-conc-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.report-conc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--border-strong);
+}
+.report-conc-dot.is-live { background: var(--ok); }
+.report-conc-dot.is-warn { background: var(--warn); }
+.report-conc-dot.is-muted { background: var(--hairline); }
+.report-conc-track {
+  width: 72px;
+  height: 3.5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.report-conc-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--border-strong);
+}
+.report-conc-fill.is-live { background: var(--ok); }
+.report-conc-fill.is-warn { background: var(--warn); }
+
+.report-source-flat-facts {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--ui-surface-inset);
+  overflow: hidden;
+}
+.report-source-fact-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.report-source-fact-row + .report-source-fact-row { border-top: 1px solid var(--hairline); }
+
+@media (max-width: 1280px) {
+  .report-overview-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .report-stat:nth-child(4)::before { display: none; }
+  .report-stat:nth-child(n+4) { border-top: 1px solid var(--hairline); }
+  .report-source-workbench { grid-template-columns: minmax(0, 1fr); }
+  .report-source-table-pane { border-right: 0; border-bottom: 1px solid var(--hairline); max-height: 340px; }
+}
 
 /* 提供商积分池：并列展示，不将不同体系的读数合成一个余额 */
 .report-credit-pools { margin-top: 8px; padding: 10px 16px 12px; border-top: 1px solid var(--hairline); }
