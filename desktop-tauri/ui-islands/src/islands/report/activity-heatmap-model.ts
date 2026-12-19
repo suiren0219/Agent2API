@@ -253,6 +253,25 @@ export function buildPowertoolsGrid(
   return buildFromDailyList(days, metric, t('近 1 年 · 按天（每列 1 周）'))
 }
 
+function accumulateBucketCredit(
+  target: ReturnType<typeof emptyTotals>,
+  item: { requests?: number; credit?: number | null; creditKnownRequests?: number; creditMissingRequests?: number },
+): void {
+  const credit = creditValue(item.credit)
+  const cov = coverageOf(item)
+  if (credit != null) {
+    target.credit = (target.credit ?? 0) + credit
+  }
+  if (!cov.unknown) {
+    target.creditKnown += cov.known
+    target.creditMissing += cov.missing
+  } else {
+    const reqs = Math.max(0, Number(item.requests) || 0)
+    if (credit != null) target.creditKnown += reqs || 1
+    else target.creditMissing += reqs
+  }
+}
+
 /** 构造「按周」跨年矩阵（每年 1 行 × 52 周） */
 export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapMetric): YearRowView[] {
   if (!summary) return []
@@ -271,8 +290,18 @@ export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapM
       const reqs = Number(day.requests) || 0
       const toks = Number(day.tokens ?? day.totalTokens) || 0
       const cost = Number(day.costUsd) || 0
-      if (!reqs && !toks && !cost) return acc
-      acc.push({ year: d.getFullYear(), week: Math.min(52, Math.floor(dayOfYear(d) / 7) + 1), requests: reqs, tokens: toks, costUsd: cost })
+      const credit = creditValue(day.credit)
+      if (!reqs && !toks && !cost && credit == null) return acc
+      acc.push({
+        year: d.getFullYear(),
+        week: Math.min(52, Math.floor(dayOfYear(d) / 7) + 1),
+        requests: reqs,
+        tokens: toks,
+        costUsd: cost,
+        credit,
+        creditKnownRequests: day.creditKnownRequests,
+        creditMissingRequests: day.creditMissingRequests,
+      })
       return acc
     }, [])
 
@@ -286,6 +315,7 @@ export function buildWeeklyMatrix(summary: StatsSummary | null, metric: HeatmapM
     prev.requests += Number(item.requests) || 0
     prev.tokens += Number(item.tokens) || 0
     prev.costUsd += Number(item.costUsd) || 0
+    accumulateBucketCredit(prev, item)
     map.set(key, prev)
   }
 
@@ -335,8 +365,18 @@ export function buildMonthlyMatrix(summary: StatsSummary | null, metric: Heatmap
       const reqs = Number(day.requests) || 0
       const toks = Number(day.tokens ?? day.totalTokens) || 0
       const cost = Number(day.costUsd) || 0
-      if (!reqs && !toks && !cost) return acc
-      acc.push({ year: d.getFullYear(), month: d.getMonth() + 1, requests: reqs, tokens: toks, costUsd: cost })
+      const credit = creditValue(day.credit)
+      if (!reqs && !toks && !cost && credit == null) return acc
+      acc.push({
+        year: d.getFullYear(),
+        month: d.getMonth() + 1,
+        requests: reqs,
+        tokens: toks,
+        costUsd: cost,
+        credit,
+        creditKnownRequests: day.creditKnownRequests,
+        creditMissingRequests: day.creditMissingRequests,
+      })
       return acc
     }, [])
 
@@ -350,6 +390,7 @@ export function buildMonthlyMatrix(summary: StatsSummary | null, metric: Heatmap
     prev.requests += Number(item.requests) || 0
     prev.tokens += Number(item.tokens) || 0
     prev.costUsd += Number(item.costUsd) || 0
+    accumulateBucketCredit(prev, item)
     map.set(key, prev)
   }
 

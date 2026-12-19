@@ -1,7 +1,9 @@
+use std::sync::atomic::Ordering;
+
 use crate::server::core::limiter;
 
 use super::record::{clamp_model_cow, MAX_MODEL_CHARS};
-use super::{daily, lifecycle, now_ms, retention, sql, stale_cutoff, NewRequestEntry, RequestSource, RequestStats, RunningProgress, MAX_RAW_ROWS};
+use super::{credit_backfill, daily, lifecycle, now_ms, retention, sql, stale_cutoff, NewRequestEntry, RequestSource, RequestStats, RunningProgress, MAX_RAW_ROWS};
 
 pub(crate) struct LimiterEvent<'a> {
     pub account: &'a str,
@@ -59,7 +61,7 @@ impl RequestStats {
         if !write_request_row && !needs_daily && limiter_event.is_none() && key_usage_event.is_none() {
             return;
         }
-        self.ensure_credit_ready();
+        // 热路径绝不做同步全库回填；若后台回填尚未完成且存在待回填旧日报，则暂缓本次裁剪，避免提前删明细。
         let record = entry.normalize();
         let bounds = retention::RetentionBounds::of(retention);
         let maintain = write_request_row && self.should_maintain();
@@ -71,13 +73,16 @@ impl RequestStats {
                     && !record.id.is_empty()
                     && sql::terminal_record_exists(&tx, &record.id)?;
                 let mut trimmed = 0usize;
+                let allow_trim = maintain
+                    && (self.credit_ready.load(Ordering::Acquire)
+                        || !credit_backfill::has_pending_credit_backfill(&tx)?);
                 if !terminal_exists {
                     if write_request_row {
                         let updated = sql::update_running_request(&tx, &record)?;
                         if updated == 0 {
                             sql::insert_request(&tx, &record)?;
                         }
-                        if maintain {
+                        if allow_trim {
                             trimmed += sql::delete_expired_requests(&tx, bounds.requests_ms)?;
                             trimmed += retention::trim_requests(&tx, bounds.request_count)?;
                         }
@@ -158,7 +163,6 @@ impl RequestStats {
         if id.is_empty() || !self.retention().request_log_enabled {
             return;
         }
-        self.ensure_credit_ready();
         let model = clamp_model_cow(model);
         let client_model = clamp_model_cow(client_model);
         let bounds = self.retention_bounds();
@@ -169,7 +173,10 @@ impl RequestStats {
             sql::insert_started_request(&tx, id, ts, &model, &client_model, client_reasoning, client_protocol, source, is_test)?;
             let finished = lifecycle::finish_stale(&tx, stale_cutoff(), now_ms())?;
             let mut trimmed = 0usize;
-            if maintain {
+            if maintain
+                && (self.credit_ready.load(Ordering::Acquire)
+                    || !credit_backfill::has_pending_credit_backfill(&tx)?)
+            {
                 trimmed += sql::delete_expired_requests(&tx, bounds.requests_ms)?;
                 trimmed += retention::trim_requests(&tx, bounds.request_count)?;
             }
@@ -196,7 +203,6 @@ impl RequestStats {
     }
 
     pub fn sweep_stale_running(&self) {
-        self.ensure_credit_ready();
         let bounds = self.retention_bounds();
         let guard = self.guard();
         let finished = self.with_conn_mut(&guard, |conn| {

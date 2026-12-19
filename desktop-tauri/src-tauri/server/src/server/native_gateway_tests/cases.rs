@@ -708,8 +708,11 @@ pub(super) async fn run_gemini(h: &Harness) {
     let key = "key-gemini-e2e";
     h.key(key, &["custom-native-gemini", "custom-chat-bridge"], &[]);
 
-    // 1. GET /v1beta/models & GET /v1beta/models/{*spec}（含 models/ 前缀剥离）
-    let (status, _, bytes) = h.call_raw("GET", "/v1beta/models", None, &[]).await;
+    // 1. GET /v1beta/models & GET /v1beta/models/{*spec}（强制鉴权 + 含 models/ 前缀剥离）
+    let (anon_status, _, _) = h.call_raw("GET", "/v1beta/models", None, &[]).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, bytes) = h.call_raw("GET", "/v1beta/models", None, &[("x-goog-api-key", key)]).await;
     assert_eq!(status, StatusCode::OK);
     let list: Value = serde_json::from_slice(&bytes).unwrap();
     let models = list["models"].as_array().unwrap();

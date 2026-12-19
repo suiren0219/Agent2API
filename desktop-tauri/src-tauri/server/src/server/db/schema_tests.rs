@@ -586,6 +586,51 @@ fn v50_to_v51_adds_daily_client_ip_stats_and_covers_stats_cleared_and_heatmap_qu
 }
 
 #[test]
+fn v53_covers_summary_rows_with_credit_column_including_existing_v53_db() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for v in 1..=52 {
+        apply_version(&conn, v, &mut cleaned).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 52).unwrap();
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+
+    let assert_covering = |conn: &Connection| {
+        for origin_clause in ["", " AND origin = 'gateway'", " AND origin = 'local_direct'"] {
+            let query = format!(
+                "SELECT ts, model, upstream_model, total_tokens, cache_read_tokens, prompt_tokens, \
+                 completion_tokens, (status >= 200 AND status < 300 AND error IS NULL), \
+                 origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms, \
+                 status, error, credit \
+                 FROM requests WHERE ts >= 1765400000000 AND ts <= 1765600000000 \
+                 AND is_test = 0 AND status <> 0 AND stats_cleared = 0{origin_clause}"
+            );
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING COVERING INDEX idx_requests_summary")),
+                "query={query}, plan={plan:?}"
+            );
+        }
+    };
+
+    assert_covering(&conn);
+
+    // 模拟已升级到 v53 但 idx_requests_summary 尚未纳入 credit 的存量库：重跑 migrate 应幂等补齐索引。
+    conn.execute_batch(include_str!("schema_v51_report_perf.sql"))
+        .unwrap();
+    migrate(&conn).unwrap();
+    assert_covering(&conn);
+}
+
+#[test]
 fn v51_to_v52_covers_log_cleared_request_queries() {
     let conn = Connection::open_in_memory().unwrap();
     let mut cleaned = 0;

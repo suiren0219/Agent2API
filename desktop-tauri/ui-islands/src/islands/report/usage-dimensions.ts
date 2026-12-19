@@ -55,6 +55,7 @@ export function dimensionNames(rows: DimensionRow[], dimension: TrendDimension):
   const counts = new Map<string, number>()
   for (const row of rows) {
     const id = dimensionIdentity(row, dimension)
+    if (labels.has(id)) continue
     const label = dimensionLabel(row, dimension)
     labels.set(id, label)
     counts.set(label, (counts.get(label) || 0) + 1)

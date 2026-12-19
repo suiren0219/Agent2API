@@ -213,15 +213,6 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     visible: supportsGraphicsDesktop,
   },
   {
-    id: 'display-language',
-    category: 'display',
-    title: t('语言设置'),
-    summary: t('切换软件界面显示语言或跟随系统语言'),
-    keywords: '语言 简体中文 繁体 英文 日语 韩语 多语言 language locale i18n english',
-    selector: '#settings-language',
-    heading: t('语言设置'),
-  },
-  {
     id: 'display-units',
     category: 'display',
     title: t('计量单位'),

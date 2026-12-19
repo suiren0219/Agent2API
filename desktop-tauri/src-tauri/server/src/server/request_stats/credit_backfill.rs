@@ -17,16 +17,15 @@
 //! 更完整的一份（见 `merge_credit`），并且整个日行只回填一次 —— 版本号就是
 //! 幂等闸门。调用方负责事务，本模块只写语句，不自己 BEGIN。
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
-use super::clock::{date_key, day_of};
 use super::record::{
     AccountAccum, CreditAccum, DailyEntry, ModelAccum, ProviderAccum, CREDIT_STATS_VERSION,
 };
 use super::source::{ApiKeyAccum, ClientAccum, ClientIpAccum, UsageAccum};
-use super::{daily, fold_into_daily, sql};
+use super::{daily, source_backfill, RequestStats};
 
 /// 积分重叠合并：按 known 条数选择更完整的一份。
 fn merge_credit(existing: &CreditAccum, incoming: &CreditAccum) -> CreditAccum {
@@ -42,16 +41,30 @@ fn fill_usage(existing: &mut UsageAccum, recovered: &UsageAccum) {
 }
 
 fn fill_models(existing: &mut [ModelAccum], recovered: &[ModelAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<&str, &ModelAccum> = recovered
+        .iter()
+        .map(|item| (item.model.as_str(), item))
+        .collect();
     for row in existing.iter_mut() {
-        if let Some(source) = recovered.iter().find(|item| item.model == row.model) {
+        if let Some(source) = index.get(row.model.as_str()) {
             row.credit = merge_credit(&row.credit, &source.credit);
         }
     }
 }
 
 fn fill_clients(existing: &mut [ClientAccum], recovered: &[ClientAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<&str, &ClientAccum> = recovered
+        .iter()
+        .map(|item| (item.client.as_str(), item))
+        .collect();
     for row in existing.iter_mut() {
-        if let Some(source) = recovered.iter().find(|item| item.client == row.client) {
+        if let Some(source) = index.get(row.client.as_str()) {
             fill_usage(&mut row.usage, &source.usage);
             fill_models(&mut row.models, &source.models);
         }
@@ -59,37 +72,60 @@ fn fill_clients(existing: &mut [ClientAccum], recovered: &[ClientAccum]) {
 }
 
 fn fill_ips(existing: &mut [ClientIpAccum], recovered: &[ClientIpAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<&str, &ClientIpAccum> = recovered
+        .iter()
+        .map(|item| (item.ip.as_str(), item))
+        .collect();
     for row in existing.iter_mut() {
-        if let Some(source) = recovered.iter().find(|item| item.ip == row.ip) {
+        if let Some(source) = index.get(row.ip.as_str()) {
             fill_usage(&mut row.usage, &source.usage);
         }
     }
 }
 
 fn fill_providers(existing: &mut [ProviderAccum], recovered: &[ProviderAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<&str, &ProviderAccum> = recovered
+        .iter()
+        .map(|item| (item.provider.as_str(), item))
+        .collect();
     for row in existing.iter_mut() {
-        if let Some(source) = recovered.iter().find(|item| item.provider == row.provider) {
+        if let Some(source) = index.get(row.provider.as_str()) {
             row.credit = merge_credit(&row.credit, &source.credit);
         }
     }
 }
 
 fn fill_accounts(existing: &mut [AccountAccum], recovered: &[AccountAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<&str, &AccountAccum> = recovered
+        .iter()
+        .map(|item| (item.account_id.as_str(), item))
+        .collect();
     for row in existing.iter_mut() {
-        if let Some(source) = recovered
-            .iter()
-            .find(|item| item.account_id == row.account_id)
-        {
+        if let Some(source) = index.get(row.account_id.as_str()) {
             row.credit = merge_credit(&row.credit, &source.credit);
         }
     }
 }
 
 fn fill_keys(existing: &mut [ApiKeyAccum], recovered: &[ApiKeyAccum]) {
+    if existing.is_empty() || recovered.is_empty() {
+        return;
+    }
+    let index: HashMap<(&str, &str), &ApiKeyAccum> = recovered
+        .iter()
+        .map(|item| ((item.identity.id.as_str(), item.identity.source.as_str()), item))
+        .collect();
     for row in existing.iter_mut() {
-        let Some(source) = recovered.iter().find(|item| {
-            item.identity.id == row.identity.id && item.identity.source == row.identity.source
-        }) else {
+        let Some(source) = index.get(&(row.identity.id.as_str(), row.identity.source.as_str())) else {
             continue;
         };
         fill_usage(&mut row.usage, &source.usage);
@@ -98,11 +134,10 @@ fn fill_keys(existing: &mut [ApiKeyAccum], recovered: &[ApiKeyAccum]) {
     }
 }
 
-/// 把一份「按剩余明细重算」的当天累计里的积分字段并进已有日报行。
+/// 把一份「按剩余明细重算」或「旧日报」的当天累计里的积分字段并进目标日报行（覆盖全部 6 维及子组）。
 ///
-/// 只遍历**已有条目**：旧日报缺某一维时这里不新建组，缺维度的差额由报表的
-/// 余量逻辑归入「未知」组。
-fn fill_day_credit(day: &mut DailyEntry, recovered: &DailyEntry) {
+/// 只遍历**已有条目**：不新建维度组，缺维度的差额由报表的余量逻辑归入「未知」组。
+pub(super) fn fill_day_credit(day: &mut DailyEntry, recovered: &DailyEntry) {
     day.credit = merge_credit(&day.credit, &recovered.credit);
     fill_models(&mut day.model_tokens, &recovered.model_tokens);
     fill_providers(&mut day.provider_stats, &recovered.provider_stats);
@@ -112,49 +147,97 @@ fn fill_day_credit(day: &mut DailyEntry, recovered: &DailyEntry) {
     fill_keys(&mut day.api_key_stats, &recovered.api_key_stats);
 }
 
-/// 回填所有 `credit_stats_version < CREDIT_STATS_VERSION` 的日报行。
-///
-/// 返回真正改写的天数；0 = 没有候选（新库 / 已回填过）。
+pub(super) fn has_pending_credit_backfill(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_daily WHERE credit_stats_version < ?1)",
+        params![CREDIT_STATS_VERSION],
+        |row| row.get(0),
+    )
+}
+
+/// 在单个已有连接/事务内回填全部 `credit_stats_version < CREDIT_STATS_VERSION` 的日报行（逐日窄列扫描）。
+#[allow(dead_code)]
 pub(super) fn backfill_credit(conn: &Connection) -> rusqlite::Result<usize> {
-    let mut days = daily::select_daily_map(conn)?;
-    days.retain(|_, day| day.credit_stats_version < CREDIT_STATS_VERSION);
-    if days.is_empty() {
+    let pending_dates: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT date FROM request_daily WHERE credit_stats_version < ?1 ORDER BY date DESC",
+        )?;
+        let rows = stmt.query_map(params![CREDIT_STATS_VERSION], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if pending_dates.is_empty() {
         return Ok(0);
     }
 
-    // 只按仍保留的生产明细重算：与报表口径一致，排除测试、进行中与已清理报表的行。
-    let mut recovered: BTreeMap<String, DailyEntry> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM requests WHERE is_test = 0 AND status <> 0 AND stats_cleared = 0 ORDER BY ts, row_id",
-            sql::REQUEST_COLUMNS,
-        ))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let item = sql::decode_request(row)?.normalized_for_aggregate();
-            let key = date_key(day_of(item.ts));
-            if !days.contains_key(&key) {
-                continue;
-            }
-            let day = recovered
-                .entry(key.clone())
-                .or_insert_with(|| DailyEntry::new(key));
-            fold_into_daily(day, &item);
-        }
-    }
-
     let mut changed = 0;
-    for (key, mut day) in days {
-        if let Some(source) = recovered.get(&key) {
-            fill_day_credit(&mut day, source);
+    for key in pending_dates {
+        let Some(mut day) = daily::select_daily_row(conn, &key)? else {
+            continue;
+        };
+        if day.credit_stats_version >= CREDIT_STATS_VERSION {
+            continue;
         }
-        // 版本与积分字段同一次 UPDATE：中断后要么整行还是旧版本（下次重跑），
-        // 要么新版本与新积分都已落库。总量列一个字节都不碰。
+        if let Some(recovered) = source_backfill::recover_day_narrow(conn, &key)? {
+            fill_day_credit(&mut day, &recovered.daily);
+        }
         day.credit_stats_version = CREDIT_STATS_VERSION;
         daily::update_credit_columns(conn, &day)?;
         changed += 1;
     }
     Ok(changed)
+}
+
+impl RequestStats {
+    /// 按本地自然日逐日窄列回填积分字段（最近日期优先），每日独立短事务提交后释放锁并让出调度，
+    /// 彻底避免全表 46 列大事务冻结前台请求与实时记账。
+    pub(super) fn run_credit_backfill_chunked(&self) -> bool {
+        let pending_dates: Option<Vec<String>> = {
+            let guard = self.guard();
+            self.with_conn(&guard, |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT date FROM request_daily WHERE credit_stats_version < ?1 ORDER BY date DESC",
+                )?;
+                let rows =
+                    stmt.query_map(params![CREDIT_STATS_VERSION], |row| row.get::<_, String>(0))?;
+                rows.collect()
+            })
+        };
+        let Some(pending_dates) = pending_dates else {
+            return false;
+        };
+        let mut all_ok = true;
+        for key in pending_dates {
+            let recovered = {
+                let guard = self.guard();
+                self.with_conn(&guard, |conn| source_backfill::recover_day_narrow(conn, &key))
+            };
+            let Some(recovered) = recovered else {
+                all_ok = false;
+                continue;
+            };
+            let written = {
+                let guard = self.guard();
+                self.with_conn_mut(&guard, |conn| {
+                    let tx = conn.transaction()?;
+                    if let Some(mut latest_day) = daily::select_daily_row(&tx, &key)? {
+                        if latest_day.credit_stats_version < CREDIT_STATS_VERSION {
+                            if let Some(ref source) = recovered {
+                                fill_day_credit(&mut latest_day, &source.daily);
+                            }
+                            latest_day.credit_stats_version = CREDIT_STATS_VERSION;
+                            daily::update_credit_columns(&tx, &latest_day)?;
+                        }
+                    }
+                    tx.commit()
+                })
+            };
+            if written.is_none() {
+                all_ok = false;
+            }
+            std::thread::yield_now();
+        }
+        all_ok
+    }
 }
 
 #[cfg(test)]
@@ -709,5 +792,87 @@ mod tests {
                 "cacheTrend24h 的模型 known 之和必须等于该小时"
             );
         }
+    }
+
+    #[test]
+    fn credit_accum_sanitizes_nan_negative_and_overflow() {
+        let mut acc = CreditAccum::sanitized(f64::NAN, -5);
+        assert_eq!(acc, CreditAccum { sum: 0.0, known: 0 });
+        acc.merge(&CreditAccum { sum: -10.0, known: -3 });
+        assert_eq!(acc, CreditAccum { sum: 0.0, known: 0 });
+        acc.merge(&CreditAccum { sum: f64::INFINITY, known: 2 });
+        assert_eq!(acc.sum, 0.0);
+        assert_eq!(acc.known, 2);
+        acc.merge(&CreditAccum { sum: 3.5, known: i64::MAX });
+        assert!((acc.sum - 3.5).abs() < 1e-9);
+        assert_eq!(acc.known, i64::MAX);
+        let res = acc.residual(&CreditAccum { sum: 1.0, known: 10 });
+        assert!((res.sum - 2.5).abs() < 1e-9);
+        assert_eq!(res.known, i64::MAX - 10);
+    }
+
+    #[test]
+    fn heatmap_weeks_and_months_emit_credit_and_coverage() {
+        let (stats, _guard) = stats();
+        let ts = now_ms();
+        stats.record(entry(ts, "hw1", 200, Some(4.5), "m1", "p1", "acc1", "zcode", "k1"));
+        stats.record(entry(ts + 1, "hw2", 200, None, "m1", "p1", "acc1", "zcode", "k1"));
+        let summary = stats.usage_summary("all", None, None, None, None);
+
+        for field in ["heatmapWeeks", "heatmapMonths"] {
+            let rows = summary[field].as_array().unwrap();
+            assert!(!rows.is_empty(), "{field} 不应为空");
+            let total_known: i64 = rows
+                .iter()
+                .map(|r| r["creditKnownRequests"].as_i64().unwrap())
+                .sum();
+            let total_missing: i64 = rows
+                .iter()
+                .map(|r| r["creditMissingRequests"].as_i64().unwrap())
+                .sum();
+            let total_credit: f64 = rows.iter().filter_map(|r| r["credit"].as_f64()).sum();
+            assert_eq!(total_known, 1, "{field} known 应守恒");
+            assert_eq!(total_missing, 1, "{field} missing 应守恒");
+            assert!((total_credit - 4.5).abs() < 1e-9, "{field} credit 应守恒");
+        }
+    }
+
+    #[test]
+    fn rebuild_day_preserves_per_dimension_credits_when_details_partial() {
+        let (stats, _guard) = stats();
+        let ts = now_ms();
+        let day_date = day_of(ts);
+        let key = date_key(day_date);
+        stats.record(entry(ts, "r1", 200, Some(2.0), "m1", "p1", "acc1", "zcode", "k1"));
+        stats.record(entry(ts + 1, "r2", 200, Some(3.0), "m1", "p1", "acc1", "zcode", "k1"));
+
+        // 删掉一条明细后再 rebuild_day：日总计和各维度 credit 均应保留更完整的历史读数 (5.0 / known=2)
+        stats
+            .db
+            .as_ref()
+            .unwrap()
+            .with_mut(|conn| {
+                conn.execute("DELETE FROM requests WHERE id = 'r1'", []).unwrap();
+                crate::server::request_stats::aggregate::rebuild_day(conn, day_date).unwrap();
+            })
+            .unwrap();
+
+        let row = stats
+            .db
+            .as_ref()
+            .unwrap()
+            .with(|conn| daily::select_daily_row(conn, &key))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!((row.credit.sum - 5.0).abs() < 1e-9);
+        assert_eq!(row.credit.known, 2);
+        assert!((row.model_tokens[0].credit.sum - 5.0).abs() < 1e-9);
+        assert_eq!(row.model_tokens[0].credit.known, 2);
+        assert!((row.provider_stats[0].credit.sum - 5.0).abs() < 1e-9);
+        assert!((row.account_stats[0].credit.sum - 5.0).abs() < 1e-9);
+        assert!((row.client_stats[0].usage.credit.sum - 5.0).abs() < 1e-9);
+        assert!((row.api_key_stats[0].usage.credit.sum - 5.0).abs() < 1e-9);
+        assert!((row.api_key_stats[0].models[0].credit.sum - 5.0).abs() < 1e-9);
     }
 }

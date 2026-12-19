@@ -69,9 +69,13 @@ const host = () => window as unknown as HostWindow
  * 与 app.js::restoredPage 保持一致的初始页解析：避免首屏外壳硬编码落在「报表」
  * 而业务按 localStorage 去挂载另一个隐藏页面，导致首屏或刷新停在纯黑空容器。
  */
+function isKnownPageKey(key: string): boolean {
+  return key in FALLBACK_PAGE_LABELS || key.startsWith('plugin:')
+}
+
 export function resolveInitialPage(): string {
   const live = host().wbApp?.currentPage
-  if (live && live in FALLBACK_PAGE_LABELS) return live
+  if (live && isKnownPageKey(live)) return live
   let saved = DEFAULT_PAGE
   try {
     saved = localStorage.getItem(PAGE_STORAGE_KEY) || DEFAULT_PAGE
@@ -84,7 +88,7 @@ export function resolveInitialPage(): string {
   if (layout && sidebar?.isVisible && !sidebar.isVisible(layout, saved)) {
     resolved = sidebar.firstVisibleKey?.(layout) || DEFAULT_PAGE
   }
-  return resolved in FALLBACK_PAGE_LABELS ? resolved : DEFAULT_PAGE
+  return isKnownPageKey(resolved) ? resolved : DEFAULT_PAGE
 }
 
 function initialLabelFor(key: string): string {

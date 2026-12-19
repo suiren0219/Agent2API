@@ -41,7 +41,7 @@ pub async fn ps() -> Response {
 
 /// GET /api/tags
 pub async fn tags(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    let scope = match optional_key_scope(&headers) {
+    let scope = match require_key_scope(&headers) {
         Ok(scope) => scope,
         Err(resp) => return resp,
     };
@@ -86,7 +86,7 @@ pub async fn show(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let scope = match optional_key_scope(&headers) {
+    let scope = match require_key_scope(&headers) {
         Ok(scope) => scope,
         Err(resp) => return resp,
     };
@@ -236,16 +236,12 @@ pub async fn chat(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn optional_key_scope(
+fn require_key_scope(
     headers: &HeaderMap,
 ) -> Result<Option<crate::server::core::key_scope::KeyScope>, Response> {
-    if headers.contains_key("x-api-key") || headers.contains_key(header::AUTHORIZATION) {
-        match super::model_access::authenticate(headers, "") {
-            Ok(access) => Ok(access.scope),
-            Err(error) => Err(error.payload_response()),
-        }
-    } else {
-        Ok(None)
+    match super::model_access::authenticate(headers, "") {
+        Ok(access) => Ok(access.scope),
+        Err(error) => Err(error.payload_response()),
     }
 }
 

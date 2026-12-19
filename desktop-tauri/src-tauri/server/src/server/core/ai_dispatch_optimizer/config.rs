@@ -11,6 +11,8 @@ pub const STATE_KV_KEY: &str = "aiDispatchOptimizerState";
 pub const DEFAULT_RUN_TIME: &str = "08:30";
 pub const DEFAULT_CUSTOM_PROMPT: &str = "优先消耗 7 天内即将到期且仍有剩余积分的账号，避免过期浪费；余额充裕且无临期压力的账号排后；余额耗尽或凭证异常的账号沉底。";
 pub const MAX_PROMPT_CHARS: usize = 600;
+pub const MAX_PROVIDER_CHARS: usize = 128;
+pub const MAX_MODEL_CHARS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,6 +115,8 @@ pub struct AiDispatchState {
     #[serde(default)]
     pub last_run_at: i64,
     #[serde(default)]
+    pub last_success_at: i64,
+    #[serde(default)]
     pub last_auto_date: String,
     #[serde(default)]
     pub next_run_at: i64,
@@ -151,8 +155,18 @@ pub fn normalize_config(mut config: AiDispatchConfig) -> Result<AiDispatchConfig
     let (h, m) = parse_hhmm(&config.run_time)
         .ok_or_else(|| "执行时间格式须为 HH:mm（例如 08:30）".to_string())?;
     config.run_time = format!("{h:02}:{m:02}");
-    config.ai_provider = config.ai_provider.trim().to_string();
-    config.ai_model = config.ai_model.trim().to_string();
+    config.ai_provider = config
+        .ai_provider
+        .trim()
+        .chars()
+        .take(MAX_PROVIDER_CHARS)
+        .collect();
+    config.ai_model = config
+        .ai_model
+        .trim()
+        .chars()
+        .take(MAX_MODEL_CHARS)
+        .collect();
     let trimmed = config.custom_prompt.trim();
     config.custom_prompt = if trimmed.is_empty() {
         DEFAULT_CUSTOM_PROMPT.to_string()
@@ -220,6 +234,21 @@ pub fn schedule_summary(cfg: &AiDispatchConfig) -> String {
     format!("每天 {} · {mode} · {model}", cfg.run_time)
 }
 
+/// 解析本地日期与时刻，兼容夏令时春跳（不存在的墙钟时刻顺延至其后首个合法本地时刻）。
+fn resolve_local_timestamp_ms(date: chrono::NaiveDate, target_time: NaiveTime) -> Option<i64> {
+    let naive = date.and_time(target_time);
+    if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
+        return Some(dt.timestamp_millis());
+    }
+    for shift_mins in [30_i64, 60, 90, 120] {
+        let shifted = naive + chrono::Duration::minutes(shift_mins);
+        if let Some(dt) = Local.from_local_datetime(&shifted).earliest() {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
+}
+
 /// 计算下一次每日定点触发时刻（毫秒）。若今日已自动跑过（`last_auto_date == today`），则顺延到明天。
 pub fn compute_next_daily_run_at(
     cfg: &AiDispatchConfig,
@@ -238,9 +267,7 @@ pub fn compute_next_daily_run_at(
         date += chrono::Duration::days(1);
     }
     for _ in 0..=3 {
-        let naive = date.and_time(target_time);
-        if let Some(local_dt) = Local.from_local_datetime(&naive).earliest() {
-            let ts = local_dt.timestamp_millis();
+        if let Some(ts) = resolve_local_timestamp_ms(date, target_time) {
             if ts > now_ms {
                 return Some(ts);
             }
@@ -268,21 +295,40 @@ pub fn is_due_today(cfg: &AiDispatchConfig, last_auto_date: &str, now_ms: i64) -
     if last_auto_date == today_str {
         return false;
     }
-    let naive = now_dt.date_naive().and_time(target_time);
-    let Some(target_dt) = Local.from_local_datetime(&naive).earliest() else {
+    let Some(target_ts) = resolve_local_timestamp_ms(now_dt.date_naive(), target_time) else {
         return false;
     };
-    now_ms >= target_dt.timestamp_millis()
+    now_ms >= target_ts
+}
+
+/// 基于持久化 `next_run_at` 判断定时调度是否到期：
+/// 在今天 `run_time` 之后才开启开关时，`save_config` 已把 `next_run_at` 排到明天，不会意外立即触发。
+pub fn is_due(cfg: &AiDispatchConfig, state: &AiDispatchState, now_ms: i64) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    let today = local_date_string(now_ms);
+    if !today.is_empty() && state.last_auto_date == today {
+        return false;
+    }
+    if state.next_run_at > 0 {
+        return now_ms >= state.next_run_at;
+    }
+    is_due_today(cfg, &state.last_auto_date, now_ms)
 }
 
 pub fn task_card_json(running: bool) -> Value {
     let cfg = load_config();
     let state = load_state();
     let now = logging::now_ms();
+    let today = local_date_string(now);
     let next_run_at = if cfg.enabled {
-        compute_next_daily_run_at(&cfg, &state.last_auto_date, now)
-            .map(|ts| json!(ts))
-            .unwrap_or(Value::Null)
+        let scheduled = if state.next_run_at > 0 && state.last_auto_date != today {
+            Some(state.next_run_at)
+        } else {
+            compute_next_daily_run_at(&cfg, &state.last_auto_date, now)
+        };
+        scheduled.map(|ts| json!(ts)).unwrap_or(Value::Null)
     } else {
         Value::Null
     };
@@ -301,7 +347,7 @@ pub fn task_card_json(running: bool) -> Value {
         "running": running,
         "lastRunAt": ts_or_null(state.last_run_at),
         "lastAttemptAt": ts_or_null(state.last_run_at),
-        "lastSuccessAt": ts_or_null(state.last_run_at),
+        "lastSuccessAt": ts_or_null(state.last_success_at),
         "lastResult": state.last_result,
         "lastError": state.last_error,
         "retryAt": Value::Null,
@@ -336,5 +382,44 @@ mod tests {
         let next = compute_next_daily_run_at(&cfg, "2026-06-15", now_ms).unwrap();
         assert!(next > now_ms);
         assert_eq!(local_date_string(next), "2026-06-16");
+    }
+
+    #[test]
+    fn enabling_after_run_time_defers_until_persisted_next_run_at() {
+        let cfg = AiDispatchConfig {
+            enabled: true,
+            run_time: "08:30".to_string(),
+            ..AiDispatchConfig::default()
+        };
+        let naive = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap();
+        let now_ms = Local.from_local_datetime(&naive).earliest().unwrap().timestamp_millis();
+        let tomorrow_run = compute_next_daily_run_at(&cfg, "", now_ms).unwrap();
+        assert_eq!(local_date_string(tomorrow_run), "2026-06-16");
+
+        let state = AiDispatchState {
+            next_run_at: tomorrow_run,
+            ..AiDispatchState::default()
+        };
+        assert!(!is_due(&cfg, &state, now_ms));
+        assert!(is_due(&cfg, &state, tomorrow_run));
+    }
+
+    #[test]
+    fn optimizer_kv_keys_are_reserved_and_fields_bounded() {
+        assert!(crate::server::db::schema::is_reserved(CONFIG_KV_KEY));
+        assert!(crate::server::db::schema::is_reserved(STATE_KV_KEY));
+        let normalized = normalize_config(AiDispatchConfig {
+            ai_provider: "p".repeat(300),
+            ai_model: "m".repeat(500),
+            custom_prompt: "x".repeat(900),
+            ..AiDispatchConfig::default()
+        })
+        .unwrap();
+        assert_eq!(normalized.ai_provider.chars().count(), MAX_PROVIDER_CHARS);
+        assert_eq!(normalized.ai_model.chars().count(), MAX_MODEL_CHARS);
+        assert_eq!(normalized.custom_prompt.chars().count(), MAX_PROMPT_CHARS);
     }
 }

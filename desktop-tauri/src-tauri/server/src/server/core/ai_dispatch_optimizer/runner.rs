@@ -99,6 +99,9 @@ pub fn launch_run(
 
 /// 手动一键应用最近一次 AI 生成的调度方案到全局账号优先级。
 pub fn apply_last_plan(store: &AccountStore) -> Result<Value, String> {
+    if is_running() {
+        return Err("AI 调度优化正在分析中，请等待本次分析完成后再应用".to_string());
+    }
     let state = config::load_state();
     let Some(mut plan) = state.last_plan else {
         return Err("暂无可应用的 AI 调度方案，请先执行一次分析".to_string());
@@ -107,11 +110,8 @@ pub fn apply_last_plan(store: &AccountStore) -> Result<Value, String> {
         return Err("方案中不包含可应用的账号顺序".to_string());
     }
     let snapshot = store.list_accounts();
-    let current_ids: Vec<String> = crate::server::core::routing::accounts_of(&snapshot)
-        .iter()
-        .filter_map(|acc| crate::server::core::routing::account_id(acc).map(str::to_string))
-        .collect();
-    let merged = reconcile_account_ids(&plan.ordered_account_ids, &current_ids);
+    let current_accounts = crate::server::core::routing::accounts_of(&snapshot);
+    let merged = reconcile_grouped_account_ids(&plan.ordered_account_ids, &current_accounts);
     store
         .reorder_accounts(&merged)
         .map_err(|error| format!("应用调度顺位失败：{error:?}"))?;
@@ -172,8 +172,14 @@ async fn execute_run(
     }
 
     let now_ms = logging::now_ms();
-    let facts = collector::collect_account_facts(&store, now_ms);
-    let snapshots = maint_types::accounts(&store);
+    let store_for_collect = store.clone();
+    let (facts, snapshots) = tokio::task::spawn_blocking(move || {
+        let facts = collector::collect_account_facts(&store_for_collect, now_ms);
+        let snapshots = maint_types::accounts(&store_for_collect);
+        (facts, snapshots)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), HashMap::new()));
 
     if facts.is_empty() {
         let meta = make_meta_item(
@@ -183,7 +189,7 @@ async fn execute_run(
             started.elapsed(),
         );
         let detail = recorder.finish(Vec::new(), Some(meta));
-        finish_state(source, now_start, &cfg, None, "暂无可分析账号".to_string(), None);
+        finish_state(source, now_start, &cfg, None, "暂无可分析账号".to_string(), None, true);
         return detail;
     }
 
@@ -213,21 +219,36 @@ async fn execute_run(
                 None,
                 format!("分析失败：{error}"),
                 Some(error.clone()),
+                false,
             );
             logging::log_with_level("[AiDispatch]", &format!("AI 调度优化失败：{error}"), "error");
             return detail;
         }
     };
 
-    // 3. 若开启自动应用且确实存在顺位变化，原子写回全局优先级队列
+    // 3. 若开启自动应用且确实存在顺位变化，先与当前实时账号清单按组对齐，再原子写回全局优先级队列
     let mut apply_error: Option<String> = None;
     if cfg.auto_apply && plan.changed_count > 0 {
-        match store.reorder_accounts(&plan.ordered_account_ids) {
-            Ok(_) => {
+        let store_for_reorder = store.clone();
+        let preferred_ids = plan.ordered_account_ids.clone();
+        let reorder_res = tokio::task::spawn_blocking(move || {
+            let snapshot = store_for_reorder.list_accounts();
+            let current_accounts = crate::server::core::routing::accounts_of(&snapshot);
+            let merged = reconcile_grouped_account_ids(&preferred_ids, &current_accounts);
+            store_for_reorder
+                .reorder_accounts(&merged)
+                .map(|_| merged)
+                .map_err(|error| format!("自动应用顺位失败：{error:?}"))
+        })
+        .await
+        .map_err(|error| format!("自动应用顺位任务中断：{error}"))
+        .and_then(|res| res);
+        match reorder_res {
+            Ok(merged) => {
+                plan.ordered_account_ids = merged;
                 plan.applied_at = Some(logging::now_ms());
             }
-            Err(error) => {
-                let msg = format!("自动应用顺位失败：{error:?}");
+            Err(msg) => {
                 plan.warnings.push(msg.clone());
                 apply_error = Some(msg);
             }
@@ -299,6 +320,7 @@ async fn execute_run(
     let meta = make_meta_item(meta_status, &apply_tag, meta_msg.clone(), elapsed);
     let detail = recorder.finish(items, Some(meta));
 
+    let succeeded = apply_error.is_none();
     finish_state(
         source,
         now_start,
@@ -306,6 +328,7 @@ async fn execute_run(
         Some(plan),
         meta_msg.clone(),
         apply_error.or(ai_warning),
+        succeeded,
     );
     logging::log("[AiDispatch]", &format!("AI 调度优化（{}）：{meta_msg}", if source == "manual" { "手动" } else { "定时" }));
     detail
@@ -318,9 +341,13 @@ fn finish_state(
     plan: Option<AiDispatchPlan>,
     summary: String,
     error: Option<String>,
+    succeeded: bool,
 ) {
     config::update_state(|state| {
         state.last_run_at = now_ms;
+        if succeeded {
+            state.last_success_at = now_ms;
+        }
         if source == "automatic" {
             state.last_auto_date = config::local_date_string(now_ms);
         }
@@ -375,24 +402,51 @@ async fn try_analyze_with_ai(
         serde_json::to_string(&facts_json).unwrap_or_default()
     );
 
-    let text = call_gateway_model(upstream, &provider, &model, system_prompt, &user_prompt).await?;
+    let max_tokens = (1200 + facts.len() * 60).clamp(1200, 4096);
+    let text = call_gateway_model(upstream, &provider, &model, system_prompt, &user_prompt, max_tokens).await?;
     let parsed = parse_ai_json(&text)?;
     let ordered_ids = normalize_grouped_order(facts, &parsed.provider_order, &parsed.account_order, &parsed.ordered_account_ids);
+    let clean_summary = sanitize_llm_text(&parsed.summary, 200);
+    let clean_warnings: Vec<String> = parsed
+        .warnings
+        .iter()
+        .take(8)
+        .map(|w| sanitize_llm_text(w, 160))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let clean_reasons: HashMap<String, String> = parsed
+        .reasons
+        .iter()
+        .map(|(k, v)| (k.clone(), sanitize_llm_text(v, 80)))
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
     Ok(build_plan_from_order(
         facts,
         ordered_ids,
         "ai",
         &provider,
         &model,
-        if parsed.summary.trim().is_empty() {
+        if clean_summary.is_empty() {
             "AI 已结合积分到期与余量重新评估调度顺序".to_string()
         } else {
-            parsed.summary.trim().to_string()
+            clean_summary
         },
-        parsed.warnings,
-        &parsed.reasons,
+        clean_warnings,
+        &clean_reasons,
         now_ms,
     ))
+}
+
+fn sanitize_llm_text(raw: &str, max_chars: usize) -> String {
+    let safe = maint_types::safe_message(raw);
+    let collapsed = safe
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed.chars().take(max_chars).collect()
 }
 
 async fn call_gateway_model(
@@ -401,6 +455,7 @@ async fn call_gateway_model(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    max_tokens: usize,
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + AI_TIMEOUT;
     let telemetry = Arc::new(RequestTelemetry::new());
@@ -411,10 +466,11 @@ async fn call_gateway_model(
             { "role": "user", "content": user_prompt }
         ],
         "temperature": 0.2,
-        "max_tokens": 1200,
+        "max_tokens": max_tokens,
         "stream": false,
     });
     let allowed_providers = (!provider.trim().is_empty()).then(|| KeyScope::provider_only(provider));
+    let ignore_model_gate = allowed_providers.is_some();
     let request = ForwardRequest {
         body,
         stream: false,
@@ -423,7 +479,7 @@ async fn call_gateway_model(
         telemetry: telemetry.clone(),
         allowed_providers,
         pinned_account: None,
-        ignore_model_gate: true,
+        ignore_model_gate,
         proxy_override: None,
     };
 
@@ -498,7 +554,23 @@ fn parse_ai_json(raw: &str) -> Result<AiRawResponse, String> {
     Err("AI 返回内容不是合法的 JSON 调度方案".to_string())
 }
 
-/// 严格按「提供商分组连续」不变量清洗并补全 AI 给出的账号顺序，确保不丢号、无幻觉。
+fn is_exhausted(f: &AccountDispatchFact) -> bool {
+    !f.unlimited && f.remaining.is_some_and(|r| r <= 0.0)
+}
+
+/// 确定性健康分层：0=健康启用，1=启用但异常/需重登/余额查询失败/已耗尽，2=已禁用。
+fn health_tier(f: &AccountDispatchFact) -> u8 {
+    if !f.enabled {
+        2
+    } else if f.needs_relogin || f.usage_error.is_some() || is_exhausted(f) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 严格按「提供商分组连续 + 健康分层沉底」不变量清洗并补全 AI 给出的账号顺序，确保不丢号、无幻觉、
+/// 禁用/异常/耗尽账号永不排在健康账号之前。
 fn normalize_grouped_order(
     facts: &[AccountDispatchFact],
     ai_provider_order: &[String],
@@ -540,48 +612,101 @@ fn normalize_grouped_order(
             provider_order.push(p);
         }
     }
+    // 确定性安全约束：至少含 1 个健康账号的提供商永远排在全组异常/停用的提供商之前（组内保留 AI 偏好顺序）。
+    provider_order.sort_by_key(|provider| {
+        by_provider
+            .get(provider)
+            .and_then(|members| members.iter().map(|m| health_tier(m)).min())
+            .unwrap_or(2)
+    });
 
-    // 每组内部按 ai_account_order[p] -> ai_flat_ids -> 原顺序 排好
+    // 每组内部按 ai_account_order[p] -> ai_flat_ids -> 原顺序 排好，再按健康分层稳定分区
     let mut result = Vec::with_capacity(facts.len());
     for provider in provider_order {
         let Some(members) = by_provider.get(provider) else {
             continue;
         };
-        let valid: HashSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
+        let member_by_id: HashMap<&str, &AccountDispatchFact> =
+            members.iter().map(|m| (m.id.as_str(), *m)).collect();
         let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut group_ordered: Vec<&AccountDispatchFact> = Vec::with_capacity(members.len());
         if let Some(list) = ai_account_order.get(provider) {
             for id in list {
-                if valid.contains(id.as_str()) && seen_ids.insert(id.as_str()) {
-                    result.push(id.clone());
+                if let Some(&fact) = member_by_id.get(id.as_str()) {
+                    if seen_ids.insert(fact.id.as_str()) {
+                        group_ordered.push(fact);
+                    }
                 }
             }
         }
         for id in ai_flat_ids {
-            if valid.contains(id.as_str()) && seen_ids.insert(id.as_str()) {
-                result.push(id.clone());
+            if let Some(&fact) = member_by_id.get(id.as_str()) {
+                if seen_ids.insert(fact.id.as_str()) {
+                    group_ordered.push(fact);
+                }
             }
         }
-        for member in members {
+        for &member in members {
             if seen_ids.insert(member.id.as_str()) {
-                result.push(member.id.clone());
+                group_ordered.push(member);
             }
+        }
+        group_ordered.sort_by_key(|f| health_tier(f));
+        for fact in group_ordered {
+            result.push(fact.id.clone());
         }
     }
     result
 }
 
-fn reconcile_account_ids(preferred: &[String], current: &[String]) -> Vec<String> {
-    let valid: HashSet<&str> = current.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(current.len());
+/// 将方案中的推荐顺位与当前实时账号清单对齐，同时严格保持同一提供商下账号连续分组（新增账号归入同组末尾）。
+fn reconcile_grouped_account_ids(preferred: &[String], current_accounts: &[Value]) -> Vec<String> {
+    let mut by_provider: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current_providers: Vec<String> = Vec::new();
+    let mut id_to_provider: HashMap<String, String> = HashMap::new();
+    for acc in current_accounts {
+        let Some(id) = crate::server::core::routing::account_id(acc) else {
+            continue;
+        };
+        let provider = crate::server::core::routing::provider_of(acc).to_string();
+        if !by_provider.contains_key(&provider) {
+            current_providers.push(provider.clone());
+        }
+        by_provider.entry(provider.clone()).or_default().push(id.to_string());
+        id_to_provider.insert(id.to_string(), provider);
+    }
+
+    let mut provider_order: Vec<String> = Vec::new();
+    let mut seen_providers: HashSet<String> = HashSet::new();
     for id in preferred {
-        if valid.contains(id.as_str()) && seen.insert(id.as_str()) {
-            out.push(id.clone());
+        if let Some(provider) = id_to_provider.get(id) {
+            if seen_providers.insert(provider.clone()) {
+                provider_order.push(provider.clone());
+            }
         }
     }
-    for id in current {
-        if seen.insert(id.as_str()) {
-            out.push(id.clone());
+    for provider in current_providers {
+        if seen_providers.insert(provider.clone()) {
+            provider_order.push(provider);
+        }
+    }
+
+    let mut out = Vec::with_capacity(id_to_provider.len());
+    for provider in provider_order {
+        let Some(members) = by_provider.get(&provider) else {
+            continue;
+        };
+        let valid: HashSet<&str> = members.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        for id in preferred {
+            if valid.contains(id.as_str()) && seen.insert(id.as_str()) {
+                out.push(id.clone());
+            }
+        }
+        for id in members {
+            if seen.insert(id.as_str()) {
+                out.push(id.clone());
+            }
         }
     }
     out
@@ -596,16 +721,12 @@ pub fn build_rule_plan(facts: &[AccountDispatchFact], now_ms: i64) -> AiDispatch
     }
 
     let account_score = |f: &AccountDispatchFact| -> (u8, i64, usize) {
-        let exhausted = !f.unlimited && f.remaining.is_some_and(|r| r <= 0.0);
-        let healthy = f.enabled && !f.needs_relogin && !exhausted;
-        let bucket = if !f.enabled {
-            3
-        } else if !healthy {
-            2
-        } else if f.credit_expires_at.is_some() {
-            0
-        } else {
-            1
+        let tier = health_tier(f);
+        let bucket = match tier {
+            2 => 3,
+            1 => 2,
+            _ if f.credit_expires_at.is_some() => 0,
+            _ => 1,
         };
         let expiry = f.credit_expires_at.unwrap_or(i64::MAX);
         (bucket, expiry, f.current_rank)
@@ -631,8 +752,10 @@ pub fn build_rule_plan(facts: &[AccountDispatchFact], now_ms: i64) -> AiDispatch
                 "账号已停用，排至末尾".to_string()
             } else if f.needs_relogin {
                 "需要重新登录，自动降权".to_string()
-            } else if !f.unlimited && f.remaining.is_some_and(|r| r <= 0.0) {
+            } else if is_exhausted(f) {
                 "余额已耗尽，自动沉底".to_string()
+            } else if f.usage_error.is_some() {
+                "余额查询异常，自动降权".to_string()
             } else if let Some(ts) = f.credit_expires_at {
                 expiring_count += 1;
                 format!("{}，优先消耗防过期", format_expiry_countdown(ts, now_ms))
@@ -767,7 +890,7 @@ pub fn spawn(store: AccountStore, upstream: UpstreamService) {
             {
                 let now = logging::now_ms();
                 let state = config::load_state();
-                if config::is_due_today(&cfg, &state.last_auto_date, now) {
+                if config::is_due(&cfg, &state, now) {
                     if let Err(error) = launch_run(store.clone(), upstream.clone(), false) {
                         logging::verbose("[AiDispatch]", &format!("跳过本次定时调度优化：{error}"));
                     }
@@ -841,5 +964,55 @@ mod tests {
             &parsed.ordered_account_ids,
         );
         assert_eq!(order, vec!["b2", "b1", "a1"]);
+    }
+
+    #[test]
+    fn normalize_grouped_order_deterministically_sinks_unhealthy_and_disabled() {
+        let mut p1_bad = sample_fact("p1-bad", "p1", 1, Some(2_000_000), Some(100.0), true);
+        p1_bad.needs_relogin = true;
+        let mut p1_err = sample_fact("p1-err", "p1", 2, Some(2_000_000), Some(100.0), true);
+        p1_err.usage_error = Some("timeout".into());
+        let p1_ok = sample_fact("p1-ok", "p1", 3, None, Some(50.0), true);
+        let p1_off = sample_fact("p1-off", "p1", 4, Some(2_000_000), Some(100.0), false);
+        let p2_zero = sample_fact("p2-zero", "p2", 5, Some(2_000_000), Some(0.0), true);
+
+        let facts = vec![p1_bad, p1_err, p1_ok, p1_off, p2_zero];
+        // 即使 LLM 企图把全组耗尽的 p2 排第一、并把禁用/异常号排在健康号之前，清洗后也必须按健康层沉底
+        let mut ai_accounts = HashMap::new();
+        ai_accounts.insert(
+            "p1".to_string(),
+            vec!["p1-off".into(), "p1-bad".into(), "p1-err".into(), "p1-ok".into()],
+        );
+        let order = normalize_grouped_order(
+            &facts,
+            &["p2".into(), "p1".into()],
+            &ai_accounts,
+            &[],
+        );
+        assert_eq!(order, vec!["p1-ok", "p1-bad", "p1-err", "p1-off", "p2-zero"]);
+    }
+
+    #[test]
+    fn build_rule_plan_demotes_usage_error_accounts() {
+        let now = 1_000_000i64;
+        let mut errored = sample_fact("a1", "p1", 1, Some(now + 1000), Some(100.0), true);
+        errored.usage_error = Some("upstream 500".into());
+        let healthy = sample_fact("a2", "p1", 2, None, Some(100.0), true);
+        let plan = build_rule_plan(&[errored, healthy], now);
+        assert_eq!(plan.ordered_account_ids, vec!["a2", "a1"]);
+        assert!(plan.items[1].reason.contains("异常"));
+    }
+
+    #[test]
+    fn reconcile_grouped_account_ids_keeps_new_accounts_inside_their_provider_group() {
+        let preferred = vec!["b1".into(), "a1".into(), "deleted".into()];
+        let current = vec![
+            json!({ "id": "a1", "provider": "pA" }),
+            json!({ "id": "a2", "provider": "pA" }),
+            json!({ "id": "b1", "provider": "pB" }),
+            json!({ "id": "b2", "provider": "pB" }),
+        ];
+        let merged = reconcile_grouped_account_ids(&preferred, &current);
+        assert_eq!(merged, vec!["b1", "b2", "a1", "a2"]);
     }
 }

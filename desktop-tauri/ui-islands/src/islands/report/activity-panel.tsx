@@ -48,10 +48,17 @@ export const ActivityPanel = React.memo(function ActivityPanel({ summary, loadin
   const [granularity, setGranularity] = React.useState<HeatmapGranularity>(() => readHeatmapGranularity())
   const [hovered, setHovered] = React.useState<HoveredTip | null>(null)
 
-  // 全局口径切换时，热力图着色指标跟随（tokens / requests / credit）；费用档仅由本面板手动选择。
+  // 仅当全局口径实际切换时跟随同步（首屏挂载保留用户在 localStorage 中持久化的「费用/积分」等偏好）。
+  const prevGlobalMetricRef = React.useRef(globalMetric)
   React.useEffect(() => {
+    if (prevGlobalMetricRef.current === globalMetric) return
+    prevGlobalMetricRef.current = globalMetric
     setMetric(globalToHeatmapMetric(globalMetric))
   }, [globalMetric])
+
+  React.useEffect(() => {
+    setHovered(null)
+  }, [granularity, metric, summary])
 
   const changeMetric = React.useCallback((next: HeatmapMetric) => {
     setMetric(next)

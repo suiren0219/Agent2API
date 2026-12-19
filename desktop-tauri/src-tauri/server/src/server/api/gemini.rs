@@ -57,19 +57,15 @@ pub fn gemini_error_response_with_status(status: u16, error: &GatewayError) -> R
     response
 }
 
-/// `GET /v1beta/models`（只读探针；未带 Key 可列出公开模型，带 Key 时按 KeyScope 过滤并校验有效性）。
+/// `GET /v1beta/models`（强制 Key 鉴权并按 KeyScope 过滤）。
 pub async fn list_models(
     State(state): State<ServerState>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let scope = if super::model_access::has_gemini_credential(&headers, uri.query()) {
-        match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
-            Ok(access) => access.scope,
-            Err(error) => return gemini_error_response(&error),
-        }
-    } else {
-        None
+    let scope = match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
+        Ok(access) => access.scope,
+        Err(error) => return gemini_error_response(&error),
     };
     let catalog_body = catalog::models_response(state.store(), scope.as_ref());
     super::chat::spawn_catalog_refresh(&state);
@@ -81,20 +77,16 @@ pub async fn list_models(
     json_response(json!({ "models": models }))
 }
 
-/// `GET /v1beta/models/{*model}`（获取单个模型元数据）。
+/// `GET /v1beta/models/{*model}`（获取单个模型元数据，强制 Key 鉴权）。
 pub async fn get_model(
     State(state): State<ServerState>,
     Path(raw_path): Path<String>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let scope = if super::model_access::has_gemini_credential(&headers, uri.query()) {
-        match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
-            Ok(access) => access.scope,
-            Err(error) => return gemini_error_response(&error),
-        }
-    } else {
-        None
+    let scope = match super::model_access::authenticate_gemini(&headers, uri.query(), "") {
+        Ok(access) => access.scope,
+        Err(error) => return gemini_error_response(&error),
     };
     let decoded = percent_decode_path(&raw_path);
     let target = gemini::strip_models_prefix(decoded.trim_start_matches('/'));

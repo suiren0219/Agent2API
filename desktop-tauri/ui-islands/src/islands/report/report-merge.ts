@@ -283,6 +283,49 @@ function mergeSlicesByModel(slices: StatsSlice[] | undefined, rules: MergeRules)
   })
 }
 
+function mergeSlicesByProvider(
+  slices: StatsSlice[] | undefined,
+  rules: MergeRules,
+  lookupLabel?: (id: string) => string | undefined,
+): StatsSlice[] | undefined {
+  if (!Array.isArray(slices) || !Object.keys(rules).length) return slices
+  const knownLabels = new Map<string, string>()
+  for (const slice of slices) {
+    const key = String(slice.id ?? '').trim()
+    const label = String(slice.label ?? '').trim()
+    if (key && label) knownLabels.set(key, label)
+  }
+  const buckets = new Map<string, { targetKey: string; label: string; rows: StatsSlice[] }>()
+  for (const slice of slices) {
+    const key = String(slice.id ?? '').trim()
+    const targetKey = key && rules[key] ? rules[key] : key
+    const bucketId = targetKey || '__unknown__'
+    const label = targetKey
+      ? (knownLabels.get(targetKey) || lookupLabel?.(targetKey) || targetKey)
+      : String(slice.label ?? '').trim()
+    const existing = buckets.get(bucketId)
+    if (existing) existing.rows.push(slice)
+    else buckets.set(bucketId, { targetKey, label, rows: [slice] })
+  }
+  return [...buckets.values()].map(bucket => {
+    if (bucket.rows.length === 1) {
+      const single = bucket.rows[0]
+      const origKey = String(single.id ?? '').trim()
+      if (origKey && rules[origKey]) {
+        return { ...single, id: bucket.targetKey, label: bucket.label }
+      }
+      return single
+    }
+    const usage = sumUsage(bucket.rows.map(row => ({ ...row, totalTokens: amount(row.totalTokens ?? row.tokens) })))
+    return {
+      ...usage,
+      id: bucket.targetKey || undefined,
+      label: bucket.label || undefined,
+      tokens: usage.totalTokens,
+    }
+  })
+}
+
 /**
  * 将模型与提供商合并规则一并应用到整份报表摘要上，保证概览 Top 模型、
  * Top 提供商、两个环形图以及日趋势 / 24h 缓存趋势口径完全一致。
@@ -325,8 +368,12 @@ export function applyReportMerge(
     }
   }
 
-  const dailyTrend: StatsDay[] | undefined = hasModelRules && Array.isArray(summary.dailyTrend)
-    ? summary.dailyTrend.map(day => ({ ...day, models: mergeSlicesByModel(day.models, modelRules) }))
+  const dailyTrend: StatsDay[] | undefined = (hasModelRules || hasProviderRules) && Array.isArray(summary.dailyTrend)
+    ? summary.dailyTrend.map(day => ({
+      ...day,
+      ...(hasModelRules ? { models: mergeSlicesByModel(day.models, modelRules) } : null),
+      ...(hasProviderRules ? { providers: mergeSlicesByProvider(day.providers, providerRules, lookupProviderLabel) } : null),
+    }))
     : summary.dailyTrend
 
   const cacheTrend24h: StatsHour[] | undefined = hasModelRules && Array.isArray(summary.cacheTrend24h)

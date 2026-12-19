@@ -35,11 +35,9 @@ pub(super) struct SummaryRow {
 }
 
 impl SummaryRow {
-    /// 窄行的积分读数：成功终态且值合法才算 known。
+    /// 窄行的积分读数：与 `RequestEntry::credit_reading` 同口径（成功终态且值有限非负才算 known）。
     fn credit_reading(&self) -> Option<f64> {
-        if !(200..300).contains(&self.status)
-            || self.error.as_deref().is_some_and(|text| !text.is_empty())
-        {
+        if !self.successful {
             return None;
         }
         self.credit.filter(|value| value.is_finite() && *value >= 0.0)

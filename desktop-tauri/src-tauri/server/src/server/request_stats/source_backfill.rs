@@ -8,8 +8,8 @@ use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, ClientIpAccum, Usa
 use super::source_report::{merge_client_ip, merge_client_with_models, merge_key};
 use super::{daily, RequestStats};
 
-struct RecoveredDay {
-    daily: DailyEntry,
+pub(super) struct RecoveredDay {
+    pub(super) daily: DailyEntry,
     interrupted_requests: i64,
 }
 
@@ -158,7 +158,7 @@ fn interruption_gap(existing: &DailyEntry, recovered: &RecoveredDay) -> bool {
 
 /// 按单个本地自然日做极窄列扫描恢复来源维度（跳过 route / attempt_details / hits 等大列），
 /// 避免大库一次性读全表或长时间持锁。
-fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result<Option<RecoveredDay>> {
+pub(super) fn recover_day_narrow(conn: &Connection, date_key_str: &str) -> rusqlite::Result<Option<RecoveredDay>> {
     let Some(day_date) = NaiveDate::parse_from_str(date_key_str, "%Y-%m-%d").ok() else {
         return Ok(None);
     };
@@ -354,7 +354,8 @@ fn apply_day_backfill(
         // 旧版断线收尾只更新明细；用量全部对齐且差额恰好为断线行时补齐日报。
         if interruption_gap(&day, recovered) {
             let mut repaired = recovered.daily.clone();
-            repaired.credit = merge_credit(&day.credit, &recovered.daily.credit);
+            // 同时保留原日报总计及 6 个维度（含子组）里更完整的历史积分读数。
+            super::credit_backfill::fill_day_credit(&mut repaired, &day);
             repaired.credit_stats_version = day
                 .credit_stats_version
                 .max(recovered.daily.credit_stats_version);
@@ -402,11 +403,23 @@ pub(super) fn backfill_sources(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(super) fn has_pending_source_backfill(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_daily WHERE source_stats_version < ?1)",
+        params![SOURCE_STATS_VERSION],
+        |row| row.get(0),
+    )
+}
+
 impl RequestStats {
     /// 按本地自然日逐日回填历史来源维度（最近日期优先），每日独立短事务提交后释放锁，
     /// 避免在百万级存量库升级时阻塞前台请求与实时记账。
     pub fn backfill_source_dimensions(&self) {
-        let pending_dates: Vec<String> = {
+        let _ = self.run_source_backfill_chunked();
+    }
+
+    pub(super) fn run_source_backfill_chunked(&self) -> bool {
+        let pending_dates: Option<Vec<String>> = {
             let guard = self.guard();
             self.with_conn(&guard, |conn| {
                 let mut stmt = conn.prepare(
@@ -415,19 +428,23 @@ impl RequestStats {
                 let rows = stmt.query_map(params![SOURCE_STATS_VERSION], |row| row.get::<_, String>(0))?;
                 rows.collect()
             })
-            .unwrap_or_default()
         };
+        let Some(pending_dates) = pending_dates else {
+            return false;
+        };
+        let mut all_ok = true;
         for key in pending_dates {
             let recovered = {
                 let guard = self.guard();
                 self.with_conn(&guard, |conn| recover_day_narrow(conn, &key))
             };
             let Some(recovered) = recovered else {
+                all_ok = false;
                 continue;
             };
-            {
+            let written = {
                 let guard = self.guard();
-                let _ = self.with_conn_mut(&guard, |conn| {
+                self.with_conn_mut(&guard, |conn| {
                     let tx = conn.transaction()?;
                     if let Some(latest_day) = daily::select_daily_row(&tx, &key)? {
                         if latest_day.source_stats_version < SOURCE_STATS_VERSION {
@@ -435,9 +452,13 @@ impl RequestStats {
                         }
                     }
                     tx.commit()
-                });
+                })
+            };
+            if written.is_none() {
+                all_ok = false;
             }
             std::thread::yield_now();
         }
+        all_ok
     }
 }
