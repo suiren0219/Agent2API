@@ -802,6 +802,7 @@ impl ServerState {
         // （与 auto_checkin 同一理由）保证从非 tokio 上下文调用也能进入全局运行时。
         core::scheduled_tasks::spawn(state.store.clone(), state.update.clone());
         core::account_warmup::spawn(state.store.clone(), state.upstream.clone());
+        core::ai_dispatch_optimizer::spawn(state.store.clone(), state.upstream.clone());
         core::task_plugins::spawn_scheduler();
         core::upstream_versions::spawn();
         state.advertisements.warm_up();

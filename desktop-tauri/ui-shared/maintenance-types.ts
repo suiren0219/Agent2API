@@ -1,10 +1,65 @@
 export type MaintenanceTaskId =
   | 'credentialMaintenance'
+  | 'aiDispatchOptimizer'
   | 'accountWarmup'
   | 'modelRefresh'
   | 'updateCheck'
   | 'pluginCatalogCheck'
   | 'magpiePluginCheck'
+
+export type AiDispatchConfig = {
+  enabled: boolean
+  runTime: string
+  refreshUsageBeforeAnalyze: boolean
+  autoApply: boolean
+  aiProvider: string
+  aiModel: string
+  fallbackToRule: boolean
+  customPrompt: string
+}
+
+export type AiDispatchModelGroup = {
+  provider: string
+  providerLabel: string
+  enabledAccounts: number
+  defaultModel: string
+  models: string[]
+}
+
+export type AiDispatchPlanItem = {
+  accountId: string
+  accountName: string
+  provider: string
+  providerLabel: string
+  enabled: boolean
+  fromRank: number
+  toRank: number
+  creditExpiresAt: number | null
+  balanceText: string
+  action: 'promote' | 'demote' | 'keep'
+  reason: string
+}
+
+export type AiDispatchPlan = {
+  generatedAt: number
+  appliedAt: number | null
+  mode: 'ai' | 'rule_fallback'
+  providerUsed: string
+  modelUsed: string
+  summary: string
+  warnings: string[]
+  providerOrder: string[]
+  orderedAccountIds: string[]
+  changedCount: number
+  items: AiDispatchPlanItem[]
+}
+
+export type AiDispatchConfigPayload = {
+  config: AiDispatchConfig
+  models: AiDispatchModelGroup[]
+  lastPlan?: AiDispatchPlan | null
+  running?: boolean
+}
 
 export type MaintenanceSource = 'automatic' | 'manual' | 'passive'
 export type MaintenanceResultStatus = 'refreshed' | 'skipped' | 'failed'
@@ -78,6 +133,8 @@ export type MaintenanceTask = {
   saved?: boolean
   scheduleSummary?: string
   warmupConfig?: WarmupConfig
+  aiDispatchConfig?: AiDispatchConfig
+  aiDispatchPlan?: AiDispatchPlan | null
 }
 
 export type MaintenanceItem = {
@@ -152,10 +209,14 @@ export type MaintenanceApi = {
   save(taskId: MaintenanceTaskId, patch: MaintenanceTaskPatch): Promise<MaintenanceTask>
   getWarmupConfig?(): Promise<WarmupConfigPayload>
   saveWarmupConfig?(config: WarmupConfig): Promise<{ config: WarmupConfig; task?: MaintenanceTask }>
+  getAiDispatchConfig?(): Promise<AiDispatchConfigPayload>
+  saveAiDispatchConfig?(config: AiDispatchConfig): Promise<{ config: AiDispatchConfig; task?: MaintenanceTask }>
+  applyAiDispatchPlan?(): Promise<{ applied: boolean; plan: AiDispatchPlan; task?: MaintenanceTask }>
 }
 
 export const MAINTENANCE_TASKS: readonly MaintenanceTaskId[] = [
   'credentialMaintenance',
+  'aiDispatchOptimizer',
   'accountWarmup',
   'modelRefresh',
   'updateCheck',

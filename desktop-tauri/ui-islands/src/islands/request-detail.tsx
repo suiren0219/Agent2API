@@ -90,6 +90,22 @@ function ChevronIcon({ dir }: { dir: 'up' | 'down' }) {
   )
 }
 
+function ExpandIcon() {
+  return (
+    <svg width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='currentColor' strokeWidth='1.5' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+      <path d='M7.5 2H10v2.5M4.5 10H2V7.5M10 2 6.8 5.2M2 10l3.2-3.2' />
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='currentColor' strokeWidth='1.6' strokeLinecap='round' aria-hidden='true'>
+      <path d='M3 3l6 6M9 3 3 9' />
+    </svg>
+  )
+}
+
 type ActiveTarget = {
   id: string
   row: RequestRow | null
@@ -101,8 +117,10 @@ type RequestDetailProps = {
   initialId: string
   initialRow: RequestRow | null
   initialToken: number
+  mode?: 'dialog' | 'inline'
   nav?: DetailNavOptions
   onClose: () => void
+  onPopout?: (id: string, row: RequestRow | null, index: number) => void
   onFallbackSourceChange?: (getter: () => string) => void
 }
 
@@ -110,8 +128,10 @@ function RequestDetail({
   initialId,
   initialRow,
   initialToken,
+  mode = 'dialog',
   nav,
   onClose,
+  onPopout,
   onFallbackSourceChange,
 }: RequestDetailProps) {
   const navEntries = Array.isArray(nav?.entries) ? nav.entries : []
@@ -376,7 +396,8 @@ function RequestDetail({
   }, [active, showRawTab, detailLoading, showRoute])
 
   React.useEffect(() => {
-    if (navEntries.length <= 1 || target.index < 0) return
+    const canStep = navEntries.length > 1 && target.index >= 0
+    if (!canStep && mode !== 'inline') return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
       const el = event.target as HTMLElement | null
@@ -386,6 +407,12 @@ function RequestDetail({
       )) {
         return
       }
+      if (mode === 'inline' && event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+        return
+      }
+      if (!canStep) return
       if (event.key === 'ArrowUp' && target.index > 0) {
         event.preventDefault()
         stepTo(target.index - 1)
@@ -396,7 +423,7 @@ function RequestDetail({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [navEntries.length, stepTo, target.index])
+  }, [mode, navEntries.length, onClose, stepTo, target.index])
 
   React.useLayoutEffect(() => {
     const body = bodyRef.current
@@ -459,6 +486,146 @@ function RequestDetail({
   const footerHint = actionHint || (active === 'raw' ? rawHint : '')
   const requestKey = `${target.token}:${target.id || rowIdentity(detailRow)}`
 
+  const navControls = canNav ? (
+    <div className='inline-flex items-center gap-1'>
+      <span className='mr-1 font-mono text-[11px] text-muted-foreground tabular-nums'>
+        {target.index + 1} / {navEntries.length}
+      </span>
+      <Button
+        variant='outline'
+        size='icon-sm'
+        type='button'
+        disabled={target.index <= 0}
+        onClick={() => stepTo(target.index - 1)}
+        title={t('上一条（↑）')}
+        aria-label={t('上一条')}
+      >
+        <ChevronIcon dir='up' />
+      </Button>
+      <Button
+        variant='outline'
+        size='icon-sm'
+        type='button'
+        disabled={target.index >= navEntries.length - 1}
+        onClick={() => stepTo(target.index + 1)}
+        title={t('下一条（↓）')}
+        aria-label={t('下一条')}
+      >
+        <ChevronIcon dir='down' />
+      </Button>
+    </div>
+  ) : null
+
+  const tabBar = (
+    <div className={mode === 'inline' ? 'req-split-tabs' : 'flex shrink-0 flex-wrap items-center gap-2 border-b border-hairline px-5 py-2.5'}>
+      <SegmentedControl options={tabOptions} value={active} onValueChange={switchTab}
+        aria-label={t('详情内容')} className='self-start' />
+      {detailRow?.origin !== 'local_direct' ? <RequestDebugSwitch /> : null}
+    </div>
+  )
+
+  const panes = (
+    <>
+      {visitedTabs.has('detail') ? (
+        <section hidden={active !== 'detail'} className='min-w-0 shrink-0'>
+          <DetailErrorBoundary key={`detail:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
+            <RequestDetailPane row={detailRow} loadingDetail={detailLoading} />
+          </DetailErrorBoundary>
+        </section>
+      ) : null}
+      {showRoute && visitedTabs.has('route') ? (
+        <section hidden={active !== 'route'} className='min-w-0 shrink-0'>
+          <DetailErrorBoundary key={`route:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
+            <RequestRoutePane row={detailRow as RequestRow & { route: RouteDecision }} />
+          </DetailErrorBoundary>
+        </section>
+      ) : null}
+      {visitedTabs.has('preview') ? (
+        <section hidden={active !== 'preview'} className='min-w-0 shrink-0'>
+          <DetailErrorBoundary key={`preview:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
+            <PreviewPane
+              state={raw}
+              localDirect={detailRow?.origin === 'local_direct'}
+              running={running}
+              debugOn={debugOn}
+              active={active === 'preview'}
+              requestKey={requestKey}
+              scrollContainerRef={bodyRef}
+              onRetry={refreshRaw}
+            />
+          </DetailErrorBoundary>
+        </section>
+      ) : null}
+      {showRawTab && visitedTabs.has('raw') ? (
+        <section hidden={active !== 'raw'} className='min-w-0 shrink-0'>
+          <DetailErrorBoundary key={`raw:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
+            <RawPane state={debug} running={running} debugOn={debugOn} onRetry={refreshDebug} />
+          </DetailErrorBoundary>
+        </section>
+      ) : null}
+    </>
+  )
+
+  if (mode === 'inline') {
+    return (
+      <TooltipProvider delay={160}>
+        <aside className='req-split-detail' aria-label={t('请求详情')}>
+          <div className='req-split-head'>
+            <div className='flex min-w-0 flex-1 items-center gap-2'>
+              <span className='truncate text-[13.5px] font-semibold text-foreground'>{t('请求详情')}</span>
+              {detailRow ? <StatusSummary row={detailRow} /> : null}
+            </div>
+            <div className='flex shrink-0 items-center gap-1'>
+              {navControls}
+              {onPopout ? (
+                <Button
+                  variant='ghost'
+                  size='icon-sm'
+                  type='button'
+                  onClick={() => onPopout(target.id, detailRow, target.index)}
+                  title={t('弹窗放大查看')}
+                  aria-label={t('弹窗放大查看')}
+                >
+                  <ExpandIcon />
+                </Button>
+              ) : null}
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                type='button'
+                onClick={onClose}
+                title={t('收起详情（Esc）')}
+                aria-label={t('收起详情')}
+              >
+                <CloseIcon />
+              </Button>
+            </div>
+          </div>
+
+          {tabBar}
+
+          <div ref={bodyRef} className='req-split-body'>
+            {panes}
+          </div>
+
+          {footerHint || running ? (
+            <div className='req-split-foot'>
+              {footerHint ? (
+                <span className='min-w-0 flex-1 text-[11px] leading-snug text-muted-foreground'>{footerHint}</span>
+              ) : <div className='mr-auto' />}
+              {running ? (
+                <Button variant='destructive' size='sm' disabled={terminate !== 'idle'}
+                  onClick={() => { void handleTerminate() }} title={t('断开上游连接，明细记为「请求已被手动终止」')}>
+                  {t('终止请求')}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </aside>
+      </TooltipProvider>
+    )
+  }
+
   return (
     <TooltipProvider delay={160}>
       <Dialog open onOpenChange={next => { if (!next) onClose() }}>
@@ -470,81 +637,13 @@ function RequestDetail({
               </DialogTitle>
               {detailRow ? <StatusSummary row={detailRow} /> : null}
             </div>
-            {canNav ? (
-              <div className='inline-flex items-center gap-1'>
-                <span className='mr-1 font-mono text-[11px] text-muted-foreground tabular-nums'>
-                  {target.index + 1} / {navEntries.length}
-                </span>
-                <Button
-                  variant='outline'
-                  size='icon-sm'
-                  type='button'
-                  disabled={target.index <= 0}
-                  onClick={() => stepTo(target.index - 1)}
-                  title={t('上一条（↑）')}
-                  aria-label={t('上一条')}
-                >
-                  <ChevronIcon dir='up' />
-                </Button>
-                <Button
-                  variant='outline'
-                  size='icon-sm'
-                  type='button'
-                  disabled={target.index >= navEntries.length - 1}
-                  onClick={() => stepTo(target.index + 1)}
-                  title={t('下一条（↓）')}
-                  aria-label={t('下一条')}
-                >
-                  <ChevronIcon dir='down' />
-                </Button>
-              </div>
-            ) : null}
+            {navControls}
           </DialogHeader>
 
-          <div className='flex shrink-0 flex-wrap items-center gap-2 border-b border-hairline px-5 py-2.5'>
-            <SegmentedControl options={tabOptions} value={active} onValueChange={switchTab}
-              aria-label={t('详情内容')} className='self-start' />
-            {detailRow?.origin !== 'local_direct' ? <RequestDebugSwitch /> : null}
-          </div>
+          {tabBar}
 
           <DialogBody ref={bodyRef} className='min-h-0 flex-1 gap-3.5 [scrollbar-gutter:stable]'>
-            {visitedTabs.has('detail') ? (
-              <section hidden={active !== 'detail'} className='min-w-0 shrink-0'>
-                <DetailErrorBoundary key={`detail:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <RequestDetailPane row={detailRow} loadingDetail={detailLoading} />
-                </DetailErrorBoundary>
-              </section>
-            ) : null}
-            {showRoute && visitedTabs.has('route') ? (
-              <section hidden={active !== 'route'} className='min-w-0 shrink-0'>
-                <DetailErrorBoundary key={`route:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <RequestRoutePane row={detailRow as RequestRow & { route: RouteDecision }} />
-                </DetailErrorBoundary>
-              </section>
-            ) : null}
-            {visitedTabs.has('preview') ? (
-              <section hidden={active !== 'preview'} className='min-w-0 shrink-0'>
-                <DetailErrorBoundary key={`preview:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <PreviewPane
-                    state={raw}
-                    localDirect={detailRow?.origin === 'local_direct'}
-                    running={running}
-                    debugOn={debugOn}
-                    active={active === 'preview'}
-                    requestKey={requestKey}
-                    scrollContainerRef={bodyRef}
-                    onRetry={refreshRaw}
-                  />
-                </DetailErrorBoundary>
-              </section>
-            ) : null}
-            {showRawTab && visitedTabs.has('raw') ? (
-              <section hidden={active !== 'raw'} className='min-w-0 shrink-0'>
-                <DetailErrorBoundary key={`raw:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <RawPane state={debug} running={running} debugOn={debugOn} onRetry={refreshDebug} />
-                </DetailErrorBoundary>
-              </section>
-            ) : null}
+            {panes}
           </DialogBody>
 
           <DialogFooter className='shrink-0'>
@@ -563,6 +662,44 @@ function RequestDetail({
         </DialogContent>
       </Dialog>
     </TooltipProvider>
+  )
+}
+
+export function RequestDetailInline({
+  id,
+  row,
+  entries,
+  index,
+  onSelectKey,
+  onClose,
+  onPopout,
+}: {
+  id: string
+  row: RequestRow
+  entries: RequestRow[]
+  index: number
+  onSelectKey?: (key: string) => void
+  onClose: () => void
+  onPopout?: (id: string, row: RequestRow | null, index: number) => void
+}) {
+  const token = React.useMemo(() => ++seq, [id, row?.rowId, row?.ts])
+  const nav = React.useMemo<DetailNavOptions>(() => ({
+    entries,
+    index,
+    onSelectKey,
+    onClose,
+  }), [entries, index, onSelectKey, onClose])
+  return (
+    <RequestDetailShell
+      key={`${id}:${row?.rowId ?? ''}:${row?.ts ?? ''}`}
+      initialId={id}
+      initialRow={row}
+      initialToken={token}
+      mode='inline'
+      nav={nav}
+      onClose={onClose}
+      onPopout={onPopout}
+    />
   )
 }
 

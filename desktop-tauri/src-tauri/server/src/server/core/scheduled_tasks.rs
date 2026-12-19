@@ -255,6 +255,9 @@ pub fn task_by_id(id: &str) -> Value {
     if id == crate::server::core::account_warmup::TASK_ID {
         return crate::server::core::account_warmup::task_card();
     }
+    if id == crate::server::core::ai_dispatch_optimizer::TASK_ID {
+        return crate::server::core::ai_dispatch_optimizer::task_card();
+    }
     find(id)
         .map(|task| {
             let state = if task.runner == Runner::Backend {
@@ -275,6 +278,9 @@ pub fn tasks_by_ids(ids: &[&str]) -> Vec<Value> {
 fn task_from_states(id: &str, states: &Result<HashMap<String, TaskState>, String>) -> Value {
     if id == crate::server::core::account_warmup::TASK_ID {
         return crate::server::core::account_warmup::task_card();
+    }
+    if id == crate::server::core::ai_dispatch_optimizer::TASK_ID {
+        return crate::server::core::ai_dispatch_optimizer::task_card();
     }
     find(id).map(|task| {
         let state = match states {
@@ -304,6 +310,15 @@ pub fn configure_extended(
         };
         let _ = crate::server::core::account_warmup::set_enabled(enabled)?;
         let mut result = crate::server::core::account_warmup::task_card();
+        result["saved"] = json!(true);
+        return Ok(result);
+    }
+    if id == crate::server::core::ai_dispatch_optimizer::TASK_ID {
+        let Some(enabled) = patch.enabled else {
+            return Err("没有需要更新的字段".to_string());
+        };
+        let _ = crate::server::core::ai_dispatch_optimizer::set_enabled(enabled)?;
+        let mut result = crate::server::core::ai_dispatch_optimizer::task_card();
         result["saved"] = json!(true);
         return Ok(result);
     }

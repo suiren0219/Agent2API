@@ -1,14 +1,18 @@
 import * as React from 'react'
 import { Badge, Button, Empty, Meter, MetricCard, MetricGrid, MetricLabel, MetricValue } from '@ui'
-import { formatInt, formatPercent, formatTokens, type CustomRange, type StatsGroup, type StatsSummary } from '../report-charts'
+import { formatCredit, formatInt, formatPercent, formatTokens, type CustomRange, type StatsGroup, type StatsSummary } from '../report-charts'
 import { formatCost, usePricingDisplay } from '../model-pricing'
 import { t } from '../../i18n'
 import {
   KeyStateBadge,
   SourceAvatar,
+  sourceCoverageTip,
+  sourceCreditCoverage,
+  sourceCreditOf,
   sourceIdentityKey,
   sourceName,
   successTextTone,
+  type LiveKeyInfo,
   type RequestDrilldown,
   type SourceKind,
 } from './source-stats'
@@ -116,6 +120,7 @@ export function SourceDetailPane({
   range,
   dates,
   origin,
+  liveKey,
   onDrilldown,
 }: {
   kind: SourceKind
@@ -125,18 +130,33 @@ export function SourceDetailPane({
   range: string
   dates?: CustomRange
   origin?: string
+  liveKey?: LiveKeyInfo
   onDrilldown: (extra: Partial<RequestDrilldown>) => void
 }) {
   const pricing = usePricingDisplay()
   const isKey = kind === 'apiKeys'
   const isIp = kind === 'clientIps'
+  const isModel = kind === 'models'
+  const hasRemoteDetail = isKey || kind === 'clients'
   const identityKey = sourceIdentityKey(selected, kind)
   const originParam = origin && origin !== 'all' ? origin : ''
   const cacheKey = `${range}|${dates?.start || ''}|${dates?.end || ''}|${originParam}|${summary.startDate || ''}|${summary.endDate || ''}|${kind}|${identityKey}`
-  const liveSignature = `${Number(selected.requests) || 0}|${Number(selected.totalTokens) || 0}`
+  const liveSignature = `${Number(selected.requests) || 0}|${Number(selected.totalTokens ?? selected.tokens) || 0}`
 
   const cacheRef = React.useRef<Map<string, { sig: string; detail: DetailState }>>(new Map())
   const seqRef = React.useRef(0)
+  const putCache = React.useCallback((key: string, entry: { sig: string; detail: DetailState }) => {
+    const cache = cacheRef.current
+    if (cache.has(key)) cache.delete(key)
+    cache.set(key, entry)
+    // 严格控制有界 LRU 缓存上限，避免长挂切换区间或点击来源时内存持续累积
+    while (cache.size > 24) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
+  }, [])
+  React.useEffect(() => () => { cacheRef.current.clear() }, [])
   const [detailState, setDetailState] = React.useState<{ key: string; detail: DetailState | null; error: string }>({
     key: '',
     detail: null,
@@ -147,7 +167,7 @@ export function SourceDetailPane({
     && !(originParam && summary.origin && summary.origin !== originParam)
     && !(range === 'custom' && dates && (summary.startDate !== dates.start || summary.endDate !== dates.end))
   const embedded = React.useMemo<DetailState | null>(() => {
-    if (!summaryAligned || isIp) return null
+    if (!summaryAligned || !hasRemoteDetail) return null
     if (isKey) {
       const expected = selected.filterValue || 'unknown'
       if (!summary.apiKeyDetail || summary.apiKeyDetail.filterValue !== expected) return null
@@ -165,10 +185,10 @@ export function SourceDetailPane({
       modelsComplete: summary.clientDetail.modelsComplete,
       apiKeysComplete: summary.clientDetail.apiKeysComplete,
     }
-  }, [summaryAligned, isIp, isKey, selected.filterValue, selected.id, summary.apiKeyDetail, summary.clientDetail])
+  }, [summaryAligned, hasRemoteDetail, isKey, selected.filterValue, selected.id, summary.apiKeyDetail, summary.clientDetail])
 
   React.useEffect(() => {
-    if (isIp) {
+    if (!hasRemoteDetail) {
       setDetailState({ key: cacheKey, detail: null, error: '' })
       return
     }
@@ -178,7 +198,7 @@ export function SourceDetailPane({
 
     // 主报表已内嵌当前选中项的明细（例如默认排第一的客户端）时直接复用，省去一次串行往返。
     if (embedded) {
-      cacheRef.current.set(cacheKey, { sig: liveSignature, detail: embedded })
+      putCache(cacheKey, { sig: liveSignature, detail: embedded })
       setDetailState(prev => (prev.key === cacheKey && prev.detail === embedded && !prev.error
         ? prev
         : { key: cacheKey, detail: embedded, error: '' }))
@@ -224,7 +244,7 @@ export function SourceDetailPane({
             modelsComplete: payload?.clientDetail?.modelsComplete,
             apiKeysComplete: payload?.clientDetail?.apiKeysComplete,
           }
-        cacheRef.current.set(cacheKey, { sig: liveSignature, detail: next })
+        putCache(cacheKey, { sig: liveSignature, detail: next })
         setDetailState({ key: cacheKey, detail: next, error: '' })
       }).catch(failure => {
         if (cancelled || token !== seqRef.current) return
@@ -243,14 +263,27 @@ export function SourceDetailPane({
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [cacheKey, liveSignature, summaryAligned, embedded, isKey, isIp, range, dates?.start, dates?.end, originParam, selected.filterValue, selected.id])
+  }, [cacheKey, liveSignature, summaryAligned, embedded, hasRemoteDetail, isKey, range, dates?.start, dates?.end, originParam, selected.filterValue, selected.id])
 
   const detail = embedded || (detailState.key === cacheKey ? detailState.detail : cacheRef.current.get(cacheKey)?.detail || null)
-  const loading = detail === null && !detailState.error
+  const loading = hasRemoteDetail && detail === null && !detailState.error
   const name = sourceName(selected, kind)
-  const share = totalTokensSum > 0 ? (Number(selected.totalTokens) || 0) / totalTokensSum : 0
-  const selectedTokens = Number(selected.totalTokens) || 0
+  const selectedTokens = Number(selected.totalTokens ?? selected.tokens) || 0
+  const share = totalTokensSum > 0 ? selectedTokens / totalTokensSum : 0
   const incomplete = selected.tokenDetailsComplete === false
+  const rowCredit = sourceCreditOf(selected)
+  const rowCreditCoverage = sourceCreditCoverage(selected)
+  const rowCreditCovPct = rowCreditCoverage.total > 0
+    ? Math.round((rowCreditCoverage.known / rowCreditCoverage.total) * 100)
+    : null
+  const totalReqs = Number(selected.requests) || 0
+  const okReqs = Number(selected.success) || 0
+  const failReqs = Number(selected.failures) || 0
+  const successRate = typeof selected.successRate === 'number' && Number.isFinite(selected.successRate)
+    ? selected.successRate
+    : totalReqs > 0 && selected.success != null
+      ? okReqs / totalReqs
+      : null
 
   return (
     <div className='report-source-split-detail'>
@@ -261,6 +294,20 @@ export function SourceDetailPane({
             <div className='flex flex-wrap items-center gap-2'>
               <h3 className='report-source-detail-title' title={name}>{name}</h3>
               {isKey ? <KeyStateBadge row={selected} /> : null}
+              {isKey && liveKey ? (
+                <Badge
+                  variant={liveKey.maxConcurrent && liveKey.inFlight >= liveKey.maxConcurrent ? 'warning' : liveKey.inFlight > 0 ? 'info' : 'outline'}
+                  shape='tag'
+                  className='font-mono text-[10.5px]'
+                >
+                  {liveKey.maxConcurrent
+                    ? t('并发 {cur}/{max}', { cur: formatInt(liveKey.inFlight), max: formatInt(liveKey.maxConcurrent) })
+                    : t('在途 {cur} · 不限', { cur: formatInt(liveKey.inFlight) })}
+                </Badge>
+              ) : null}
+              {isKey && liveKey?.exceeded ? (
+                <Badge variant='warning' shape='tag'>{t('已达配额上限')}</Badge>
+              ) : null}
               <Badge variant='outline' shape='tag'>
                 {t('占总用量 {pct}', { pct: totalTokensSum > 0 ? formatPercent(share) : '—' })}
               </Badge>
@@ -279,35 +326,48 @@ export function SourceDetailPane({
 
       <MetricGrid className='report-source-detail-metrics'>
         <MetricCard>
-          <MetricLabel>{t('总 Token / 预估费用')}</MetricLabel>
-          <MetricValue>
-            {tokensText(selected.totalTokens)}
-            <span className='ml-1.5 text-[11.5px] font-normal text-muted-foreground'>
-              {selected.costUsd ? formatCost(selected.costUsd, pricing.currency, pricing.exchangeRate) : '—'}
-            </span>
+          <MetricLabel>{t('积分消耗 / 覆盖')}</MetricLabel>
+          <MetricValue className={rowCredit === null ? 'text-muted-foreground' : 'text-credit'}>
+            {rowCredit === null ? '—' : formatCredit(rowCredit)}
           </MetricValue>
-        </MetricCard>
-
-        <MetricCard>
-          <MetricLabel>{t('请求数 / 成功率')}</MetricLabel>
-          <MetricValue className={successTextTone(selected.successRate)}>
-            {formatInt(selected.requests)}
-            <span className='ml-1.5 text-[11.5px] font-normal'>
-              {rateText(selected.successRate)}
+          <div className='mt-1 text-[11px] text-muted-foreground tabular-nums' title={sourceCoverageTip(rowCreditCoverage)}>
+            {t('已知')} <b>{formatInt(rowCreditCoverage.known)}</b>
+            {' · '}
+            <span className={rowCreditCoverage.missing > 0 ? 'text-warning font-medium' : undefined}>
+              {t('缺失')} {formatInt(rowCreditCoverage.missing)}
             </span>
-          </MetricValue>
-          <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
-            {t('成功 {ok} / 失败 {fail}', { ok: formatInt(selected.success), fail: formatInt(selected.failures) })}
+            {rowCreditCovPct !== null ? ` (${rowCreditCovPct}%)` : ''}
           </div>
         </MetricCard>
 
         <MetricCard>
-          <MetricLabel>{t('输入 / 输出')}</MetricLabel>
+          <MetricLabel>{t('总 Token / 预估费用')}</MetricLabel>
           <MetricValue>
-            {incomplete
-              ? <span className='text-[12px] font-normal text-muted-foreground'>{t('历史明细不完整')}</span>
-              : `${tokensText(selected.promptTokens)} / ${tokensText(selected.completionTokens)}`}
+            {tokensText(selectedTokens)}
+            <span className='ml-1.5 text-[11.5px] font-normal text-muted-foreground'>
+              {selected.costUsd ? formatCost(selected.costUsd, pricing.currency, pricing.exchangeRate) : '—'}
+            </span>
           </MetricValue>
+          {!incomplete && (selected.promptTokens != null || selected.completionTokens != null) ? (
+            <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+              {t('入 {in} / 出 {out}', { in: tokensText(selected.promptTokens), out: tokensText(selected.completionTokens) })}
+            </div>
+          ) : null}
+        </MetricCard>
+
+        <MetricCard>
+          <MetricLabel>{t('请求数 / 成功率')}</MetricLabel>
+          <MetricValue className={successTextTone(successRate)}>
+            {formatInt(totalReqs)}
+            <span className='ml-1.5 text-[11.5px] font-normal'>
+              {rateText(successRate)}
+            </span>
+          </MetricValue>
+          {selected.success != null || selected.failures != null ? (
+            <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+              {t('成功 {ok} / 失败 {fail}', { ok: formatInt(okReqs), fail: formatInt(failReqs) })}
+            </div>
+          ) : null}
         </MetricCard>
 
         <MetricCard>
@@ -335,7 +395,7 @@ export function SourceDetailPane({
         </MetricCard>
       </MetricGrid>
 
-      {!isIp ? (
+      {hasRemoteDetail ? (
       <div className='report-source-breakdown'>
         {isKey ? (
           <>
@@ -383,7 +443,24 @@ export function SourceDetailPane({
           </>
         )}
       </div>
-      ) : null}
+      ) : (
+        <div className='report-source-flat-facts'>
+          <div className='report-source-fact-row'>
+            <span>{isIp ? t('统计口径') : t('模型标识')}</span>
+            <span className='font-mono text-foreground'>{isIp ? t('直连对端 IP 生产请求聚合') : (selected.model || name)}</span>
+          </div>
+          <div className='report-source-fact-row'>
+            <span>{t('积分覆盖诊断')}</span>
+            <span className='text-foreground'>{sourceCoverageTip(rowCreditCoverage)}</span>
+          </div>
+          {isModel && selected.mergedSources?.length ? (
+            <div className='report-source-fact-row'>
+              <span>{t('已合并来源模型')}</span>
+              <span className='font-mono text-muted-foreground'>{selected.mergedSources.join(', ')}</span>
+            </div>
+          ) : null}
+        </div>
+      )}
     </div>
   )
 }

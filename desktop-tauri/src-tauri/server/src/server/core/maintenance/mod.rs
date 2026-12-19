@@ -17,12 +17,13 @@ use crate::server::logging;
 use types::{Detail, Item};
 
 pub const CREDENTIAL: &str = config::KEY_CREDENTIAL_MAINTENANCE;
+pub const AI_DISPATCH: &str = crate::server::core::ai_dispatch_optimizer::TASK_ID;
 pub const ACCOUNT_WARMUP: &str = crate::server::core::account_warmup::TASK_ID;
 pub const MODEL: &str = config::KEY_MODEL_REFRESH;
 pub const UPDATE_CHECK: &str = config::KEY_UPDATE_CHECK;
 pub const PLUGIN_CATALOG: &str = "pluginCatalogCheck";
 pub const MAGPIE_PLUGIN: &str = config::KEY_MAGPIE_PLUGIN_CHECK;
-pub const ALL_TASKS: [&str; 6] = [CREDENTIAL, ACCOUNT_WARMUP, MODEL, UPDATE_CHECK, PLUGIN_CATALOG, MAGPIE_PLUGIN];
+pub const ALL_TASKS: [&str; 7] = [CREDENTIAL, AI_DISPATCH, ACCOUNT_WARMUP, MODEL, UPDATE_CHECK, PLUGIN_CATALOG, MAGPIE_PLUGIN];
 
 pub struct Request {
     pub task_id: String,

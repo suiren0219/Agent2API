@@ -35,38 +35,8 @@
     })();
   </script>
   <script>
-    // 语言引导：在 head 解析期定下界面语言，再同步注入词典 —— 必须早于所有业务脚本，
-    // 否则首屏会先按简体渲染再跳一下。解析规则与 ui/i18n.js 的 resolveLocale 逐字一致
-    // （那份供运行时查表用，这份供词典注入用，因为 i18n.js 本身也要等这段先定语言；
-    // 改一处必须同步改另一处与 login.html）。
-    (function () {
-      var CODES = ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'pt-BR'];
-      var raw = null;
-      try { raw = localStorage.getItem('workbuddy-desktop-locale'); } catch (e) { /* 存储被禁：按 auto 处理 */ }
-      var locale = 'en';
-      if (raw && raw !== 'auto' && CODES.indexOf(raw) >= 0) {
-        locale = raw;
-      } else {
-        var tags = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language];
-        for (var i = 0; i < tags.length; i++) {
-          var tag = String(tags[i] || '').toLowerCase();
-          if (!tag) continue;
-          if (tag === 'zh-tw' || tag === 'zh-hk' || tag === 'zh-mo' || tag.indexOf('hant') >= 0) { locale = 'zh-Hant'; break; }
-          if (tag.indexOf('zh') === 0) { locale = 'zh-Hans'; break; }
-          if (tag.indexOf('ja') === 0) { locale = 'ja'; break; }
-          if (tag.indexOf('ko') === 0) { locale = 'ko'; break; }
-          if (tag.indexOf('pt') === 0) { locale = 'pt-BR'; break; }
-        }
-      }
-      document.documentElement.lang = locale;
-      // 简体没有词典目录（查不到即显示简体原文），不必注入；其余语言注入
-      // **合并词典**（构建产物 i18n/combined/<locale>.js）：原来 22 个域文件
-      // 要写 22 个 <script>，现在只剩 1 个。标记告诉 i18n.js「词典已注入」，
-      // 不要再按 manifest 循环一遍。
-      if (locale === 'zh-Hans') return;
-      window.__WB_I18N_INJECTED = true;
-      document.write('<script src="i18n/combined/' + locale + '.js"><\/script>');
-    })();
+    document.documentElement.lang = 'zh-Hans';
+    window.__WB_I18N_INJECTED = true;
   </script>
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/layout.css">

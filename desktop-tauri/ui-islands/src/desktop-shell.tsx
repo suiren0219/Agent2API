@@ -97,9 +97,53 @@ let page = resolveInitialPage()
 let label = initialLabelFor(page)
 let status: Status[] = []
 let title = ''
+let themeMode = (() => {
+  try {
+    const saved = localStorage.getItem('workbuddy-desktop-theme')
+    return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+  } catch {
+    return 'system'
+  }
+})()
 const listeners = new Set<() => void>()
 let revision = 0
 const publish = () => { revision += 1; for (const listener of listeners) listener() }
+
+function ThemeModeIcon({ mode }: { mode: string }) {
+  if (mode === 'dark') {
+    return (
+      <svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.9' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+        <path d='M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' />
+      </svg>
+    )
+  }
+  if (mode === 'light') {
+    return (
+      <svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.9' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+        <circle cx='12' cy='12' r='4' />
+        <path d='M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41' />
+      </svg>
+    )
+  }
+  return (
+    <svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.9' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
+      <rect x='3' y='4' width='18' height='13' rx='2' />
+      <path d='M8 21h8M12 17v4' />
+    </svg>
+  )
+}
+
+function nextThemeMode(current: string): 'light' | 'dark' | 'system' {
+  if (current === 'system') return 'light'
+  if (current === 'light') return 'dark'
+  return 'system'
+}
+
+function themeModeLabel(mode: string): string {
+  if (mode === 'dark') return t('深色模式（点击切换跟随系统）')
+  if (mode === 'light') return t('浅色模式（点击切换深色）')
+  return t('跟随系统（点击切换浅色）')
+}
 
 function Icon({ name, size = 17 }: { name: string; size?: number }) {
   return <span className='ico shrink-0' aria-hidden='true' dangerouslySetInnerHTML={{ __html: host().wbIcons?.icon(name, size) || host().wbIcons?.icon('plugins', size) || '' }} />
@@ -239,6 +283,25 @@ function Frame() {
           <div className='spacer' />
           <div className='topbar-actions' id='topbar-status' title={title}><TopbarStatus /></div>
           <div id='page-refresh-actions' />
+          <Tooltip>
+            <TooltipTrigger render={
+              <Button
+                variant='ghost'
+                size='icon'
+                className='topbar-theme-btn'
+                aria-label={themeModeLabel(themeMode)}
+                onClick={() => {
+                  const next = nextThemeMode(themeMode)
+                  host().wbApp?.applyTheme?.(next)
+                }}
+              >
+                <ThemeModeIcon mode={themeMode} />
+              </Button>
+            } />
+            <TooltipContent side='bottom' variant='plain' className='py-1.5'>
+              {themeModeLabel(themeMode)}
+            </TooltipContent>
+          </Tooltip>
         </PageHeader>
         <RemoteCompatBanner />
         <div className='content'><div className='content-inner'>
@@ -275,7 +338,10 @@ function install() {
     sidebar(next) { groups = next; flushSync(publish) },
     page(next, text) { page = next; label = text; publish() },
     status(next, text = '') { status = next; title = text; publish() },
-    theme() { /* 主题切换已统一归入「设置 → 显示」，保留接口兼容外部调用 */ },
+    theme(mode) {
+      themeMode = mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'system'
+      publish()
+    },
     closeNavigation() { window.dispatchEvent(new Event('wb:navigation-close')) },
     toast(message, kind = 'ok') { toastManager.add({ id: 'desktop-feedback', title: message, type: kind === 'err' ? 'error' : kind === 'warn' ? 'warning' : 'success', timeout: 3500 }) },
   }

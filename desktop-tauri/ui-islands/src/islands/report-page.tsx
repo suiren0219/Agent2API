@@ -2,7 +2,7 @@ import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
 import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
-import { Badge, Empty, SegmentedControl, type SegmentedControlOption, PageHeader, PageTitle, PageDescription } from '@ui'
+import { Badge, Empty, SegmentedControl, type SegmentedControlOption } from '@ui'
 import { updateCachedDisplay } from './model-pricing'
 import {
   RANGES, DEFAULT_RANGE, RANGE_KEY, RANGE_LABEL, RANGE_OPTION_LABEL,
@@ -12,13 +12,13 @@ import {
   type CustomRange, type MetricKind, type StatsGroup, type StatsSummary,
 } from './report-charts'
 import { t } from '../i18n'
-import { ReportOverview } from './report/overview-panel'
+import { ProviderCreditPoolTable, ReportOverview } from './report/overview-panel'
 import { RankPanel } from './report/rank-panel'
 import { ActivityPanel } from './report/activity-panel'
 import { CacheWindows, CacheTrendPanel } from './report/cache-panels'
 import { ReportUsageDonuts } from './report/usage-donuts'
 import { applyReportMerge, readMergeRules, saveMergeRules, type MergeRules } from './report/report-merge'
-import { SourceStatsPanel } from './report/source-stats'
+import { ApiKeyQuickCard, SourceStatsPanel, type LiveKeyInfo } from './report/source-stats'
 import { ReportDailyTrend } from './report/daily-trend-panel'
 import { CreditPanel, type CreditReport } from './report/credit-panel'
 import { DateRangeFields } from './date-range-fields'
@@ -32,12 +32,30 @@ import { PageAutoRefresh, pageRefreshStore, usePageAutoRefresh } from './page-au
 /** /api/scheduled-tasks 里的一条（本页只关心 reportAutoRefresh 这条的形状） */
 type IntervalTask = { id?: string; enabled?: boolean; interval?: number; unit?: string }
 
+type RawLiveKey = {
+  id?: string
+  name?: string
+  enabled?: boolean
+  inFlight?: number
+  maxConcurrent?: number | null
+  usageLimit?: { metric?: 'tokens' | 'requests'; daily?: number | null; weekly?: number | null; monthly?: number | null; total?: number | null } | null
+  usage?: {
+    daily?: { tokens?: number; requests?: number }
+    weekly?: { tokens?: number; requests?: number }
+    monthly?: { tokens?: number; requests?: number }
+    total?: { tokens?: number; requests?: number }
+    exceeded?: boolean
+  } | null
+}
+
 /** 本页用到的壳侧接口（见 bridge.rs 的统计那一段） */
 type StatsBridge = {
   /** GET /api/stats/summary?range=<档位>[&startDate=&endDate=&origin=&view=] */
   getStatsSummary(range: string, dates?: CustomRange, options?: { apiKey?: string; client?: string; origin?: string; view?: string }): Promise<StatsSummary | null | undefined>
   /** GET /api/stats/credits?range=<档位>[&startDate=&endDate=]（积分报表；老版本后端没有这个方法，用前先判空） */
   getStatsCredits?(range: string, dates?: CustomRange): Promise<CreditReport | null | undefined>
+  /** GET /api/keys（读取每把 Key 的实时并发 inFlight / maxConcurrent 与配额进度） */
+  getKeys?(): Promise<{ keys?: RawLiveKey[] } | null | undefined>
 }
 
 /** 账号行徽章要读的那点账号信息（wbApp 状态里的一条） */
@@ -109,6 +127,17 @@ const METRIC_OPTIONS: readonly SegmentedControlOption<MetricKind>[] = [
   { value: 'requests', label: t('请求数') },
   { value: 'credit', label: t('积分') },
 ]
+
+type ReportViewTab = 'overview' | 'sources' | 'credits' | 'activity'
+const REPORT_VIEW_KEY = 'workbuddy-desktop-report-view'
+
+function readReportView(): ReportViewTab {
+  try {
+    const saved = sessionStorage.getItem(REPORT_VIEW_KEY)
+    if (saved === 'overview' || saved === 'sources' || saved === 'credits' || saved === 'activity') return saved
+  } catch { /* ignore */ }
+  return 'overview'
+}
 
 /** 排行 / 饼图的说明跟着口径走：Token 口径保留逐维细节，其它口径先讲清百分比分母。 */
 function metricRankTip(base: string, metric: MetricKind): string {
@@ -236,14 +265,93 @@ type CreditData = { report: CreditReport | null; error: string | null }
 
 const EMPTY_CREDIT: CreditData = { report: null, error: null }
 
+/** 轻量报表指纹：O(1) 避免每轮轮询对整棵大 JSON 做全量 stringify 常驻字符串。 */
+function summaryFingerprint(payload: StatsSummary): string {
+  const ov = payload.overview
+  const lastHour = payload.cacheTrend24h?.[payload.cacheTrend24h.length - 1]
+  const lastDay = payload.dailyTrend?.[payload.dailyTrend.length - 1]
+  return [
+    payload.range ?? '',
+    payload.startDate ?? '',
+    payload.endDate ?? '',
+    payload.origin ?? '',
+    payload.currency ?? '',
+    payload.exchangeRate ?? '',
+    ov?.requests ?? 0,
+    ov?.successful ?? 0,
+    ov?.tokens ?? 0,
+    ov?.cacheReadTokens ?? '',
+    ov?.costUsd ?? 0,
+    ov?.credit ?? '',
+    ov?.creditKnownRequests ?? '',
+    ov?.creditMissingRequests ?? '',
+    payload.apiKeys?.length ?? 0,
+    payload.clientIps?.length ?? 0,
+    payload.models?.length ?? 0,
+    payload.providers?.length ?? 0,
+    payload.accounts?.length ?? 0,
+    payload.dailyTrend?.length ?? 0,
+    lastDay?.date ?? '',
+    lastDay?.requests ?? 0,
+    lastDay?.tokens ?? 0,
+    lastHour?.hour ?? '',
+    lastHour?.requests ?? 0,
+    lastHour?.hitTokens ?? 0,
+  ].join('|')
+}
+
+function liveKeysEqual(prev: Map<string, LiveKeyInfo>, next: Map<string, LiveKeyInfo>): boolean {
+  if (prev.size !== next.size) return false
+  for (const [id, item] of next) {
+    const old = prev.get(id)
+    if (!old) return false
+    if (
+      old.name !== item.name
+      || old.enabled !== item.enabled
+      || old.inFlight !== item.inFlight
+      || old.maxConcurrent !== item.maxConcurrent
+      || old.exceeded !== item.exceeded
+      || old.quotaSummary !== item.quotaSummary
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function formatQuotaSummary(item: RawLiveKey): string {
+  const limit = item.usageLimit
+  if (!limit) return ''
+  const metric = limit.metric === 'requests' ? 'requests' : 'tokens'
+  const periods: Array<{ key: 'daily' | 'weekly' | 'monthly' | 'total'; label: string }> = [
+    { key: 'daily', label: '日' },
+    { key: 'weekly', label: '周' },
+    { key: 'monthly', label: '月' },
+    { key: 'total', label: '总' },
+  ]
+  const parts: string[] = []
+  for (const p of periods) {
+    const cap = limit[p.key]
+    if (!cap || cap <= 0) continue
+    const used = metric === 'requests'
+      ? Number(item.usage?.[p.key]?.requests) || 0
+      : Number(item.usage?.[p.key]?.tokens) || 0
+    const pct = Math.min(999, Math.round((used / cap) * 100))
+    parts.push(`${p.label} ${pct}%`)
+  }
+  return parts.slice(0, 2).join(' · ')
+}
+
 function ReportPage() {
   const [data, setData] = React.useState<PageData>(EMPTY_DATA)
   const [credit, setCredit] = React.useState<CreditData>(EMPTY_CREDIT)
+  const [liveKeys, setLiveKeys] = React.useState<Map<string, LiveKeyInfo>>(() => new Map())
   /** 积分报表正在加载（首次）：之后的重拉不闪加载态，旧读数留在屏幕上直到新数据到 */
   const [creditLoading, setCreditLoading] = React.useState(true)
   const [range, setRange] = React.useState<string>(readRange)
   /** 整页共用的用量口径：Token / 请求数 / 积分 */
   const [metric, setMetric] = React.useState<MetricKind>('tokens')
+  const [viewTab, setViewTab] = React.useState<ReportViewTab>(readReportView)
   const [origin, setOrigin] = React.useState<string>('all')
   /** 自定义区间（起止本地自然日）：只有档位选中「自定义」时随请求发出 */
   const [custom, setCustom] = React.useState<CustomRange>(readCustomRange)
@@ -311,6 +419,32 @@ function ReportPage() {
     }
   }, [])
 
+  const loadLiveKeys = React.useCallback(async (): Promise<void> => {
+    const api = shared().workbuddyDesktop
+    if (typeof api?.getKeys !== 'function') return
+    try {
+      const payload = await api.getKeys()
+      const list = Array.isArray(payload?.keys) ? payload.keys : []
+      const map = new Map<string, LiveKeyInfo>()
+      for (const item of list) {
+        if (!item?.id) continue
+        const enabled = item.enabled !== false
+        map.set(item.id, {
+          id: item.id,
+          name: String(item.name || item.id),
+          enabled,
+          inFlight: enabled ? Math.max(0, Number(item.inFlight) || 0) : 0,
+          maxConcurrent: typeof item.maxConcurrent === 'number' && item.maxConcurrent > 0 ? item.maxConcurrent : null,
+          exceeded: Boolean(item.usage?.exceeded),
+          quotaSummary: formatQuotaSummary(item),
+        })
+      }
+      setLiveKeys(prev => (liveKeysEqual(prev, map) ? prev : map))
+    } catch {
+      /* 降级忽略：不影响报表主数据展示 */
+    }
+  }, [])
+
   /**
    * 拉一次报表。不做互斥锁，而是「最后一次请求胜出」：用户连点几档范围时，用锁会把后面几次
    * 点击直接吞掉（界面停在旧数据上，看着像没反应）；这里让它们照常发出，只认最新那次的结果，
@@ -323,8 +457,9 @@ function ReportPage() {
     // 自定义区间的两个日期跟在这条请求上（后端只在 range=custom 时读它们；
     // 其余档位不带，避免出现「档位与日期各说各话」的请求）
     const dates = requested === CUSTOM_RANGE ? customRef.current : undefined
-    // 积分报表跟着同一个档位走：不 await，它自己管自己的成败与加载态
+    // 积分报表与每 Key 实时并发并行刷新：不阻塞主报表渲染
     void loadCredits(requested)
+    void loadLiveKeys()
     try {
       const api = shared().workbuddyDesktop
       if (!api) throw new Error('后端桥不可用')
@@ -340,9 +475,8 @@ function ReportPage() {
           fx: payload.fx,
         })
       }
-      // 内容与上一轮完全一致就不落 state（见 signatureRef 的说明）：轮询到「没有变化」
-      // 是常态，那一轮不该付整页重渲染的代价
-      const signature = JSON.stringify(payload)
+      // 使用轻量结构指纹避免每轮轮询全量 JSON.stringify 分配大字符串
+      const signature = summaryFingerprint(payload)
       if (signature !== signatureRef.current) {
         applyData({ summary: payload, error: null }, signature)
       }
@@ -358,7 +492,7 @@ function ReportPage() {
     } finally {
       loadingRef.current -= 1
     }
-  }, [applyData, loadCredits])
+  }, [applyData, loadCredits, loadLiveKeys])
 
   /** 外部直接塞一份数据（契约里的 render）：不带参数 = 只重绘（旧实现的能力，React 里状态
    *  没变就没有重绘的必要）；传 null 只清 lastSummary 的读数，视图不动（与旧实现 renderAll
@@ -372,7 +506,7 @@ function ReportPage() {
         exchangeRate: next.exchangeRate,
         fx: next.fx,
       })
-      applyData({ summary: next, error: null }, JSON.stringify(next))
+      applyData({ summary: next, error: null }, summaryFingerprint(next))
     }
   }, [applyData])
 
@@ -547,14 +681,55 @@ function ReportPage() {
   const modelColors = React.useMemo(() => modelColorMap(modelList || (summary?.cacheTrend24h || []).flatMap(hour =>
     (hour.models || []).map(row => ({ model: row.model, label: row.label, tokens: row.tokens })))), [modelList, summary?.cacheTrend24h])
 
+  const changeViewTab = React.useCallback((next: ReportViewTab) => {
+    setViewTab(next)
+    try { sessionStorage.setItem(REPORT_VIEW_KEY, next) } catch { /* ignore */ }
+  }, [])
+
+  const viewOptions = React.useMemo<readonly SegmentedControlOption<ReportViewTab>[]>(() => {
+    const sourceCount = (summary?.apiKeys?.length || 0) + (summary?.clientIps?.length || 0)
+    return [
+      { value: 'overview', label: t('总览与趋势') },
+      { value: 'sources', label: t('API 用量与来源'), count: sourceCount > 0 ? sourceCount : undefined },
+      { value: 'credits', label: t('积分与账单') },
+      { value: 'activity', label: t('缓存与活跃度') },
+    ]
+  }, [summary?.apiKeys?.length, summary?.clientIps?.length])
+
+  const liveConcurrency = React.useMemo(() => {
+    if (!liveKeys.size) return null
+    let totalInFlight = 0
+    let activeKeys = 0
+    let enabledKeys = 0
+    liveKeys.forEach(info => {
+      if (info.enabled) enabledKeys += 1
+      if (info.inFlight > 0) {
+        totalInFlight += info.inFlight
+        activeKeys += 1
+      }
+    })
+    return { totalInFlight, activeKeys, enabledKeys }
+  }, [liveKeys])
+
+  const hasSources = Boolean(summary?.clients || summary?.apiKeys || summary?.clientIps || summary?.models)
+
   return (
     <>
       <PageAutoRefresh id='reportAutoRefresh' settings={auto} onRefresh={() => loadPanel()} />
       <div className='report-page'>
-        <PageHeader className='report-page-heading'>
-          <div><PageTitle>{t('统计报表')}</PageTitle><PageDescription>{t('查看用量、调用来源与缓存表现')}</PageDescription></div>
+        <div className='report-topbar'>
+          <div className='report-topbar-left'>
+            <SegmentedControl<ReportViewTab>
+              options={viewOptions}
+              value={viewTab}
+              onValueChange={changeViewTab}
+              aria-label={t('报表视图切换')}
+            />
+            <div className='report-date-caption' id='report-range-label'>
+              {summary ? `${summary.startDate || '—'} — ${summary.endDate || '—'}` : RANGE_LABEL[rangeKey]} <TipQ text={TIP_RANGE} />
+            </div>
+          </div>
           <div className='report-period-control'>
-            <div className='report-date-caption' id='report-range-label'>{summary ? `${summary.startDate || '—'} — ${summary.endDate || '—'}` : RANGE_LABEL[rangeKey]} <TipQ text={TIP_RANGE} /></div>
             <div className='report-period-controls'>
               {rawSummary?.hasLocalDirect || origin !== 'all' ? (
                 <SegmentedControl options={ORIGIN_OPTIONS} value={origin} onValueChange={changeOrigin} aria-label={t('统计数据来源')} />
@@ -565,55 +740,74 @@ function ReportPage() {
             </div>
             {range === CUSTOM_RANGE ? <DateRangeFields dates={custom} onChange={changeCustomDate} /> : null}
           </div>
-        </PageHeader>
-        <ReportOverview summary={summary} loading={loading} metric={metric} providers={providerList} />
+        </div>
 
-      {/* ── Top 提供商 / Top 账号（并排两张卡，各自独立判断显隐）── */}
-      <div className='report-rank-grid'>
-        {accountList ? (
-          <RankPanel panelId='report-accounts-panel' listId='report-accounts' labelId='report-accounts-label'
-            title={t('Top 账号')} tip={metricRankTip(TIP_ACCOUNTS, metric)} rows={accountList} metric={metric}
-            badge={renderAccountBadge} emptyText={metricEmptyText(accountList, metric, t('所选范围内还没有账号用量'))} />
+        <ReportOverview summary={summary} loading={loading} metric={metric} providers={providerList} liveConcurrency={liveConcurrency} />
+
+        {viewTab === 'overview' ? (
+          <div className='report-tab-pane'>
+            <ApiKeyQuickCard summary={summary} metric={metric} liveKeys={liveKeys} onOpenAll={() => changeViewTab('sources')} />
+            <ReportDailyTrend summary={summary} loading={loading} metric={metric} />
+            <CacheTrendPanel summary={summary} loading={loading} colors={modelColors} metric={metric} />
+            <div className='report-rank-grid'>
+              {accountList ? (
+                <RankPanel panelId='report-accounts-panel' listId='report-accounts' labelId='report-accounts-label'
+                  title={t('Top 账号')} tip={metricRankTip(TIP_ACCOUNTS, metric)} rows={accountList} metric={metric}
+                  badge={renderAccountBadge} emptyText={metricEmptyText(accountList, metric, t('所选范围内还没有账号用量'))} />
+              ) : null}
+              {providerList ? (
+                <RankPanel panelId='report-providers-panel' listId='report-providers' labelId='report-providers-label'
+                  title={t('Top 提供商')} tip={metricRankTip(TIP_PROVIDERS, metric)} rows={providerList} metric={metric}
+                  emptyText={metricEmptyText(providerList, metric, t('所选范围内还没有请求记录'))} />
+              ) : null}
+            </div>
+          </div>
         ) : null}
-        {providerList ? (
-          <RankPanel panelId='report-providers-panel' listId='report-providers' labelId='report-providers-label'
-            title={t('Top 提供商')} tip={metricRankTip(TIP_PROVIDERS, metric)} rows={providerList} metric={metric}
-            emptyText={metricEmptyText(providerList, metric, t('所选范围内还没有请求记录'))} />
+
+        {viewTab === 'sources' ? (
+          <div className='report-tab-pane'>
+            {summary && hasSources ? (
+              <SourceStatsPanel
+                summary={summary}
+                range={rangeKey}
+                dates={summaryDates}
+                origin={summaryOrigin}
+                liveKeys={liveKeys}
+              />
+            ) : loading}
+            <ReportUsageDonuts
+              models={modelList}
+              providers={providerList}
+              rawModels={rawModelList}
+              rawProviders={rawProviderList}
+              modelMergeRules={modelMergeRules}
+              providerMergeRules={providerMergeRules}
+              onModelMergeRulesChange={updateModelMergeRules}
+              onProviderMergeRulesChange={updateProviderMergeRules}
+              lookupProviderLabel={lookupProviderLabel}
+              metric={metric}
+            />
+          </div>
         ) : null}
-      </div>
 
-      {/* ── 积分消耗（按账号 × 天的实测积分，紧跟账号排行；老版本后端没有这个接口时整卡不显示）── */}
-      {credit.report || credit.error ? (
-        <CreditPanel report={credit.report} error={credit.error} loading={creditLoading ? loadingBlock : null}
-          badge={renderAccountBadge} resolveLabel={resolveCreditLabel} />
-      ) : null}
+        {viewTab === 'credits' ? (
+          <div className='report-tab-pane'>
+            <ProviderCreditPoolTable rows={providerList} />
+            {credit.report || credit.error ? (
+              <CreditPanel report={credit.report} error={credit.error} loading={creditLoading ? loadingBlock : null}
+                badge={renderAccountBadge} resolveLabel={resolveCreditLabel} />
+            ) : (
+              <Empty className='report-card py-8'>{t('当前后端未提供按账号积分快照报表，上方已展示各提供商请求级积分聚合。')}</Empty>
+            )}
+          </div>
+        ) : null}
 
-      <ReportUsageDonuts
-        models={modelList}
-        providers={providerList}
-        rawModels={rawModelList}
-        rawProviders={rawProviderList}
-        modelMergeRules={modelMergeRules}
-        providerMergeRules={providerMergeRules}
-        onModelMergeRulesChange={updateModelMergeRules}
-        onProviderMergeRulesChange={updateProviderMergeRules}
-        lookupProviderLabel={lookupProviderLabel}
-        metric={metric}
-      />
-
-      <ActivityPanel summary={summary} loading={loading} metric={metric} />
-      <CacheWindows summary={summary} loading={loading} />
-      <ReportDailyTrend summary={summary} loading={loading} metric={metric} />
-      <CacheTrendPanel summary={summary} loading={loading} colors={modelColors} metric={metric} />
-
-      {(summary?.clients || summary?.apiKeys) ? (
-        <SourceStatsPanel
-          summary={summary}
-          range={rangeKey}
-          dates={summaryDates}
-          origin={summaryOrigin}
-        />
-      ) : null}
+        {viewTab === 'activity' ? (
+          <div className='report-tab-pane'>
+            <CacheWindows summary={summary} loading={loading} />
+            <ActivityPanel summary={summary} loading={loading} metric={metric} />
+          </div>
+        ) : null}
       </div>
     </>
   )

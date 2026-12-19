@@ -50,7 +50,7 @@ export const UsageDonut = React.memo(function UsageDonut({ view, ariaLabel, item
   return <div className='donut-layout'>
     <div className='donut-column'>
       <div className='donut-wrap' ref={container}>
-        <ResponsiveContainer width='100%' height='100%' minWidth={0}>
+        <ResponsiveContainer width='100%' height='100%' minWidth={0} debounce={80}>
           <PieChart aria-label={ariaLabel}>
             <Pie data={view.data} dataKey='value' nameKey='name' innerRadius='66%' outerRadius='92%'
               paddingAngle={0} stroke='var(--ui-card)' strokeWidth={1.5}
@@ -145,7 +145,7 @@ export const CacheTrendChart = React.memo(function CacheTrendChart({ series, col
     return <div className='report-chart-empty'><Empty>{t('暂无缓存趋势数据')}</Empty></div>
   }
   return <div className='report-chart-area' ref={container}>
-    <ResponsiveContainer width='100%' height='100%' minWidth={0}>
+    <ResponsiveContainer width='100%' height='100%' minWidth={0} debounce={80}>
       <LineChart data={rows} margin={{ top: 28, right: 0, left: 0, bottom: 0 }}
         aria-label={t('近 24 小时缓存命中率与{metric}趋势', { metric: metricShortLabel(metric) })}>
         <CartesianGrid stroke={gridColor} vertical={false} />
@@ -216,7 +216,7 @@ export const DailyTrendChart = React.memo(function DailyTrendChart({ rows, legen
   }
   return <>
     <div className='report-chart-area' ref={container}>
-      <ResponsiveContainer width='100%' height='100%' minWidth={0}>
+      <ResponsiveContainer width='100%' height='100%' minWidth={0} debounce={80}>
         <ComposedChart data={rows} margin={{ top: 16, right: 12, left: 0, bottom: 0 }}
           aria-label={t('按天{metric}趋势', { metric: metricShortLabel(metric) })}>
           <CartesianGrid stroke={gridColor} vertical={false} />
@@ -291,7 +291,7 @@ export function DimensionCompareChart({ rows, metric }: { rows: CompareRow[]; me
   return (
     <div className='report-compare-scroll'>
       <div className='report-compare-canvas' style={{ height }} ref={container}>
-        <ResponsiveContainer width='100%' height='100%' minWidth={0}>
+        <ResponsiveContainer width='100%' height='100%' minWidth={0} debounce={80}>
           <BarChart data={rows} layout='vertical' margin={{ top: 6, right: COMPARE_VALUE_WIDTH, left: 0, bottom: 4 }}
             aria-label={t('维度用量独立行对比')}>
             <CartesianGrid strokeDasharray='3 3' stroke={gridColor} horizontal={false} />

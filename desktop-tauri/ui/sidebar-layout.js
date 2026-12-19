@@ -54,7 +54,7 @@
    * 首帧缓存的键（**不是**权威副本 —— 权威在库里的 `kv.sidebarLayout`，见模块头）。
    * 沿用项目既有的 workbuddy-desktop-* 前缀；-v1 留给将来的结构变更。
    */
-  const STORAGE_KEY = 'workbuddy-sidebar-layout-v1';
+  const STORAGE_KEY = 'workbuddy-sidebar-layout-v5';
 
   /**
    * 菜单表 —— 与 app.js 的 PAGES / PAGE_LABELS 是同一份事实的两种表达。
@@ -230,13 +230,13 @@
     return {
       groups: [
         { id: 'g-overview', label: '概览', custom: false, hidden: false,
-          items: ['assistant', 'overview', 'accounts', 'checkin'] },
+          items: ['overview', 'keys', 'accounts', 'assistant', 'checkin'] },
         { id: 'g-forward', label: '转发链路', custom: false, hidden: false,
-          items: ['routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs'] },
+          items: ['routing', 'gateway', 'agent', 'tools', 'proxies', 'docs'] },
         { id: 'g-diag', label: '诊断', custom: false, hidden: false,
           items: ['requests', 'logs', 'scheduled', 'tasks'] },
         { id: 'g-system', label: '系统', custom: false, hidden: false,
-          items: ['plugins', 'settings'] },
+          items: ['settings', 'plugins'] },
       ],
       hidden: [],
     };
