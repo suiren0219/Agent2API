@@ -26,7 +26,6 @@
 //! 它们要写同一个库，`std::sync::Mutex` 不可重入，会当场死锁（本层所有函数
 //! 都不应自己打日志，错误一律 `Err` 交回上层处理）。
 
-use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection};
 
 use super::{TrafficEntry, MAX_ENTRIES};
@@ -36,22 +35,12 @@ use super::{TrafficEntry, MAX_ENTRIES};
 const COLUMNS: &str = "id, ts, url, provider, request_headers, request_body, status, \
      response_headers, response_body, truncated, size";
 
-/// 一条记录落库后占的文本字节合计（写进 `size` 列，见模块头）
-pub(super) fn payload_bytes(entry: &TrafficEntry) -> i64 {
-    let headers = entry.request_headers.to_string().len();
-    let body = entry.request_body.to_string().len();
-    let response_headers = entry.response_headers.as_ref().map(|item| item.to_string().len()).unwrap_or(0);
-    let response_body = entry.response_body.as_deref().map(str::len).unwrap_or(0);
-    let identity = entry.id.len() + entry.url.len() + entry.provider.len();
-    (headers + body + response_headers + response_body + identity) as i64
-}
-
 /// 行 → `TrafficEntry`。
 ///
 /// 三个可空列（`status` / `response_headers` / `response_body`）原样读成 `Option`
 /// —— **不把 NULL 折成空串**：前端的详情弹窗靠这个区分「这一侧没采到」与
 /// 「采到了但内容为空」（`ui/requests-panel.js` 的 `renderDetail`：状态码 `null`
-/// 显示 `-`，响应体为空则不渲染那一块）。写入侧同理（见 [`encode`]）。
+/// 显示 `-`，响应体为空则不渲染那一块）。写入侧同理（见 [`write_entry`]）。
 /// `request_headers` / `request_body` 是 `NOT NULL`，但为防手改库留下 NULL，
 /// 这里用 `Option` 读再回落默认值 —— 读侧不该因为一个脏值让整条查询失败。
 fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficEntry> {
@@ -88,32 +77,39 @@ fn encode_json(value: &serde_json::Value, fallback: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| fallback.to_string())
 }
 
-/// 写入用的列绑定（`insert_entry` 与 `upsert_entry` 共用一份，保证两条路径写出的
-/// 列值完全一致 —— 迁移进来的行与运行期写入的行不该有任何差别）
-fn encode(entry: &TrafficEntry) -> [SqlValue; 11] {
-    [
-        SqlValue::Text(entry.id.clone()),
-        SqlValue::Integer(entry.ts),
-        SqlValue::Text(entry.url.clone()),
-        SqlValue::Text(entry.provider.clone()),
-        SqlValue::Text(encode_json(&entry.request_headers, "{}")),
-        SqlValue::Text(encode_json(&entry.request_body, "null")),
-        // 三个可空列：None → NULL（**不写空串**，见 `decode_row` 的说明）
-        match entry.status {
-            Some(value) => SqlValue::Integer(i64::from(value)),
-            None => SqlValue::Null,
-        },
-        match entry.response_headers.as_ref() {
-            Some(value) => SqlValue::Text(encode_json(value, "null")),
-            None => SqlValue::Null,
-        },
-        match entry.response_body.as_ref() {
-            Some(value) => SqlValue::Text(value.clone()),
-            None => SqlValue::Null,
-        },
-        SqlValue::Integer(i64::from(entry.truncated)),
-        SqlValue::Integer(payload_bytes(entry)),
-    ]
+/// 三种写入共用绑定顺序。JSON 只编码一次，原始响应正文直接借用，不复制大报文。
+fn write_entry(conn: &Connection, sql: &str, entry: &TrafficEntry) -> rusqlite::Result<usize> {
+    let request_headers = encode_json(&entry.request_headers, "{}");
+    let request_body = encode_json(&entry.request_body, "null");
+    let response_headers = entry
+        .response_headers
+        .as_ref()
+        .map(|value| encode_json(value, "null"));
+    let size = entry.id.len()
+        + entry.url.len()
+        + entry.provider.len()
+        + request_headers.len()
+        + request_body.len()
+        + response_headers.as_deref().map_or(0, str::len)
+        + entry.response_body.as_deref().map_or(0, str::len);
+
+    conn.execute(
+        sql,
+        params![
+            entry.id,
+            entry.ts,
+            entry.url,
+            entry.provider,
+            request_headers,
+            request_body,
+            // Option 的 None 绑定为 SQL NULL，区别于空串和 JSON null。
+            entry.status,
+            response_headers,
+            entry.response_body,
+            entry.truncated,
+            size as i64,
+        ],
+    )
 }
 
 /// 插入一条（**纯 INSERT**：主键冲突即报错）。
@@ -126,12 +122,12 @@ fn encode(entry: &TrafficEntry) -> [SqlValue; 11] {
 /// 它是这张表写入语义的第三种形态，删掉会让「三种语义」这件事在代码里消失）。
 #[allow(dead_code)]
 pub(super) fn insert_entry(conn: &Connection, entry: &TrafficEntry) -> rusqlite::Result<()> {
-    let binds = encode(entry);
-    conn.execute(
+    write_entry(
+        conn,
         "INSERT INTO debug_traffic (id, ts, url, provider, request_headers, request_body, \
          status, response_headers, response_body, truncated, size) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        rusqlite::params_from_iter(binds.iter()),
+        entry,
     )?;
     Ok(())
 }
@@ -148,12 +144,12 @@ pub(super) fn insert_entry_ignore(
     conn: &Connection,
     entry: &TrafficEntry,
 ) -> rusqlite::Result<bool> {
-    let binds = encode(entry);
-    let changed = conn.execute(
+    let changed = write_entry(
+        conn,
         "INSERT OR IGNORE INTO debug_traffic (id, ts, url, provider, request_headers, \
          request_body, status, response_headers, response_body, truncated, size) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        rusqlite::params_from_iter(binds.iter()),
+        entry,
     )?;
     Ok(changed > 0)
 }
@@ -165,8 +161,8 @@ pub(super) fn insert_entry_ignore(
 /// 改造前是追加一行 JSONL（同 id 两行，`get` 取最后那条），这里收敛成一行 ——
 /// 读取侧语义不变（`get` 仍拿到最后写入的那份），表里不再留重复行。
 pub(super) fn upsert_entry(conn: &Connection, entry: &TrafficEntry) -> rusqlite::Result<()> {
-    let binds = encode(entry);
-    conn.execute(
+    write_entry(
+        conn,
         "INSERT INTO debug_traffic (id, ts, url, provider, request_headers, request_body, \
          status, response_headers, response_body, truncated, size) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
@@ -175,7 +171,7 @@ pub(super) fn upsert_entry(conn: &Connection, entry: &TrafficEntry) -> rusqlite:
          request_body = excluded.request_body, status = excluded.status, \
          response_headers = excluded.response_headers, response_body = excluded.response_body, \
          truncated = excluded.truncated, size = excluded.size",
-        rusqlite::params_from_iter(binds.iter()),
+        entry,
     )?;
     Ok(())
 }
@@ -189,7 +185,9 @@ pub(super) fn count_rows(conn: &Connection) -> rusqlite::Result<usize> {
 /// 按 id 取一条（同 id 多行时取 ts 最大的，再以 rowid 兜底 —— 与改造前
 /// 「内存里从尾部往前找第一个匹配」等价）
 pub(super) fn select_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<TrafficEntry>> {
-    let sql = format!("SELECT {COLUMNS} FROM debug_traffic WHERE id = ?1 ORDER BY ts DESC, rowid DESC LIMIT 1");
+    let sql = format!(
+        "SELECT {COLUMNS} FROM debug_traffic WHERE id = ?1 ORDER BY ts DESC, rowid DESC LIMIT 1"
+    );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
@@ -209,4 +207,60 @@ pub(super) fn enforce_limits(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn writes_count_stored_bytes_and_preserve_nullable_fields() -> rusqlite::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        crate::server::db::schema::migrate(&conn)?;
+        let mut entry = TrafficEntry {
+            id: "请求-1".into(),
+            ts: 42,
+            url: "https://example.org/测试".into(),
+            provider: "本地".into(),
+            request_headers: json!({"X-Test": "中文"}),
+            request_body: json!({"text": "换行\n和引号\""}),
+            status: None,
+            response_headers: None,
+            response_body: None,
+            truncated: false,
+        };
+        let check = |expected: &TrafficEntry| -> rusqlite::Result<()> {
+            let stored = select_one(&conn, &expected.id)?.unwrap();
+            assert_eq!(json!(stored), json!(expected));
+            // 用 SQLite 对实际写入的文本按字节计数，不复用写入端的大小算法。
+            let (size, bytes): (i64, i64) = conn.query_row(
+                "SELECT size, length(CAST(id || url || provider || request_headers || request_body || \
+                 coalesce(response_headers, '') || coalesce(response_body, '') AS BLOB)) \
+                 FROM debug_traffic WHERE id = ?1",
+                params![expected.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(size, bytes);
+            Ok(())
+        };
+
+        insert_entry(&conn, &entry)?;
+        check(&entry)?;
+        let original = entry.clone();
+        entry.status = Some(200);
+        entry.response_headers = Some(json!({"type": "流"}));
+        entry.response_body = Some("data: 你好🌍\n\n".into());
+        assert!(!insert_entry_ignore(&conn, &entry)?);
+        check(&original)?;
+        upsert_entry(&conn, &entry)?;
+        check(&entry)?;
+
+        entry.id = "空响应".into();
+        entry.response_headers = Some(json!(null));
+        entry.response_body = Some(String::new());
+        entry.truncated = true;
+        assert!(insert_entry_ignore(&conn, &entry)?);
+        check(&entry)
+    }
 }
